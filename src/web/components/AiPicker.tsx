@@ -1,14 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronDown, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ChevronDown, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api';
 import type { Settings } from '../types';
 import type { EngineId, ModelCatalog, ModelChoice } from '../../shared/models';
 import { resolveEffort } from '../../shared/models';
-import { effortLabel, engineLabel } from '../labels';
+import { engineLabel } from '../labels';
 import { refreshCatalog, refreshCatalogAfterProviderChange, useModelCatalog } from '../state/models';
 import { iconBtnCls } from './Dialog';
 import { EffortControl, EngineTabs, ModelList, choicesFor, effortAfterModelChange, effortStatus, modelLabel } from './ModelChooser';
-import { usePresence } from './motion';
 import { useToast } from './Toast';
 
 type Profile = 'quick' | 'heavy';
@@ -16,7 +15,7 @@ type Patch = { engine?: EngineId; claude?: Partial<Settings['claude']>; codex?: 
 
 const PROFILES: { id: Profile; title: string; subtitle: string }[] = [
   { id: 'quick', title: '빠른 작업', subtitle: '번역 · 요약 · 핵심 용어 · 용어 설명 · 대화 · 참고문헌 추출 · 분야 판별 · 내보내기 이름' },
-  { id: 'heavy', title: '깊은 작업', subtitle: 'Deep Research · 추가 분석 · 마인드맵 · 퀴즈 생성 · 인터랙티브 그림 · 연구 계보 · 논문 비교 · 발표 준비' },
+  { id: 'heavy', title: '깊은 작업', subtitle: '심층 분석 · 추가 분석 · 마인드맵 · 퀴즈 생성 · 인터랙티브 그림 · 연구 계보 · 논문 비교 · 발표 준비' },
 ];
 
 function applyPatch(s: Settings, p: Patch): Settings {
@@ -98,29 +97,33 @@ function ProfileRow({
 /** Top-bar model · effort picker. Changes save immediately; the catalog is CLI metadata only. */
 export function AiPicker() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [settingsError, setSettingsError] = useState('');
   const [engines, setEngines] = useState<Record<EngineId, boolean>>({ claude: true, codex: true });
   const { catalog, loading: catalogLoading, error: catalogError, refresh } = useModelCatalog();
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState<Profile | null>(null);
-  const presence = usePresence(open, 120);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const pillRef = useRef<HTMLButtonElement>(null);
-  const heavyPillRef = useRef<HTMLButtonElement>(null);
-  const openedFromRef = useRef<Profile>('quick');
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
   const savedRef = useRef<Settings | null>(null);
   const pendingRef = useRef<Patch[]>([]);
   const savingRef = useRef(false);
   const toast = useToast();
 
-  useEffect(() => {
+  const loadSettings = useCallback(() => {
+    setSettingsError('');
     Promise.all([api<Settings>('/api/settings'), api<Record<EngineId, boolean>>('/api/engines')])
       .then(([s, e]) => {
         savedRef.current = s;
         setSettings(s);
         setEngines(e);
       })
-      .catch((e: unknown) => toast(e instanceof Error ? e.message : 'AI 설정을 불러오지 못했습니다', { tone: 'error' }));
-  }, [toast]);
+      .catch((e: unknown) => setSettingsError(e instanceof Error ? e.message : 'AI 설정을 불러오지 못했습니다'));
+  }, []);
+
+  useEffect(() => {
+    loadSettings();
+  }, [loadSettings]);
 
   useEffect(() => {
     let disposed = false;
@@ -172,20 +175,11 @@ export function AiPicker() {
     const onDown = (e: PointerEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      setOpen(false);
-      (openedFromRef.current === 'heavy' ? heavyPillRef : pillRef).current?.focus();
-    };
     document.addEventListener('pointerdown', onDown);
-    window.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('keydown', onKey);
     };
   }, [open]);
-
-  if (!settings) return null;
 
   const patch = (p: Patch) => {
     pendingRef.current.push(p);
@@ -214,95 +208,84 @@ export function AiPicker() {
     })();
   };
 
-  const engine = settings.engine;
-  const profiles = settings[engine];
-  const selectModel = (profile: Profile, m: ModelChoice) => {
-    void patch({ [engine]: { [modelKey(profile)]: m.value, [effortKey(profile)]: effortAfterModelChange(profiles[effortKey(profile)], m) } });
-  };
-  const selectEffort = (profile: Profile, v: string) => void patch({ [engine]: { [effortKey(profile)]: v } });
-
-  const quickChoice = choicesFor(engine, catalog, profiles.quickModel).find((m) => m.value === profiles.quickModel);
-  const heavyChoice = choicesFor(engine, catalog, profiles.heavyModel).find((m) => m.value === profiles.heavyModel);
-  const quickEffort = resolveEffort(profiles.quickEffort, quickChoice);
-  const heavyEffort = resolveEffort(profiles.heavyEffort, heavyChoice);
-  const quickLabel = modelLabel(engine, catalog, profiles.quickModel);
-  const heavyLabel = modelLabel(engine, catalog, profiles.heavyModel);
-  const engineError = catalogError ?? catalog?.[engine].error ?? null;
+  const engine = settings?.engine;
+  const profiles = settings && settings[settings.engine];
+  const engineError = catalogError ?? (engine ? catalog?.[engine].error ?? null : null);
   const status = catalogLoading ? '모델 목록 불러오는 중…' : engineError ?? 'CLI에서 불러온 목록';
 
   return (
-    <div ref={wrapRef} className="relative inline-flex items-center rounded-full border border-line bg-raised">
-      <span className="pl-2 text-[12px] font-medium text-fg-muted">{engineLabel(engine)}</span>
-      <EffortControl label="빠른 작업" value={quickEffort} levels={quickChoice?.efforts ?? []} onChange={(v) => selectEffort('quick', v)} />
+    <div
+      ref={wrapRef}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (!open || event.key !== 'Escape') return;
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }}
+    >
       <button
-        ref={pillRef}
-        className="no-drag max-w-[100px] truncate rounded-lg py-1 text-[12px] font-medium text-fg hover:bg-hover"
-        aria-label={`빠른 작업 모델: ${quickLabel} · 모델 선택`}
-        aria-haspopup="dialog"
-        aria-expanded={open && expanded === 'quick'}
-        title={`빠른 작업: ${quickLabel} · ${effortLabel(quickEffort)}`}
-        onClick={() => { openedFromRef.current = 'quick'; setExpanded('quick'); setOpen((o) => !(o && expanded === 'quick')); }}
-      >{quickLabel}</button>
-      <span aria-hidden="true" className="px-1 text-fg-dim">·</span>
-      <EffortControl label="깊은 작업" value={heavyEffort} levels={heavyChoice?.efforts ?? []} onChange={(v) => selectEffort('heavy', v)} />
-      <button
-        ref={heavyPillRef}
-        className="no-drag inline-flex max-w-[120px] items-center gap-1 rounded-lg py-1 pr-2 text-[12px] font-medium text-fg hover:bg-hover"
-        aria-label={`깊은 작업 모델: ${heavyLabel} · 모델 선택`}
-        aria-haspopup="dialog"
-        aria-expanded={open && expanded === 'heavy'}
-        title={`깊은 작업: ${heavyLabel} · ${effortLabel(heavyEffort)}`}
-        onClick={() => { openedFromRef.current = 'heavy'; setExpanded('heavy'); setOpen((o) => !(o && expanded === 'heavy')); }}
+        ref={triggerRef}
+        className="library-quiet"
+        aria-controls={open ? panelId : undefined}
+        aria-expanded={open}
+        title={engine ? `${engineLabel(engine)} 모델 설정` : 'AI 모델 설정'}
+        onClick={() => setOpen((current) => !current)}
       >
-        <span className="truncate">{heavyLabel}</span>
-        <ChevronDown size={14} className={`shrink-0 text-fg-muted transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
+        <SlidersHorizontal size={16} aria-hidden />
+        AI 모델
       </button>
-      {presence.mounted && (
-        <div
-          role="dialog"
-          aria-label="AI 모델"
-          className="pr-pop no-drag absolute top-[calc(100%+8px)] right-0 z-[70] max-h-[calc(100vh-80px)] w-[380px] overflow-y-auto rounded-2xl border border-line bg-raised p-2 shadow-pop"
-          style={{ '--pr-origin': 'top right' } as CSSProperties}
-          data-closing={presence.closing || undefined}
+      {open && (
+        <section
+          id={panelId}
+          aria-label="AI 모델 설정"
+          className="paper-ai-panel no-drag rounded-xl border border-line bg-raised p-2 shadow-pop"
         >
-          <EngineTabs value={engine} engines={engines} onChange={(e) => void patch({ engine: e })} />
-          <div className="mt-1">
-            {PROFILES.map((p) => (
-              <ProfileRow
-                key={p.id}
-                title={p.title}
-                subtitle={p.subtitle}
-                engine={engine}
-                catalog={catalog}
-                loading={catalogLoading && !catalog}
-                error={engineError}
-                model={profiles[modelKey(p.id)]}
-                effort={profiles[effortKey(p.id)]}
-                expanded={expanded === p.id}
-                onToggle={() => setExpanded((x) => (x === p.id ? null : p.id))}
-                onModel={(m) => selectModel(p.id, m)}
-                onEffort={(v) => selectEffort(p.id, v)}
-              />
-            ))}
-          <p className="px-3 pt-1 text-[11.5px] text-fg-dim">대화·설명 카드는 기본적으로 빠른 작업 모델을 사용하며, 대화에서 별도로 선택한 모델이 있으면 그 설정을 따릅니다.</p>
-          <p className="px-3 pt-1 text-[11.5px] text-fg-dim">퀴즈의 새 문제 생성은 깊은 작업 모델을 사용합니다. 보기 선택·정답 확인·다시 풀기와 논문 목록 내보내기는 AI를 호출하지 않습니다.</p>
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-2 border-t border-line px-2 pt-2">
-            <span className="min-w-0 truncate text-[11.5px] text-fg-dim" title={status}>
-              {status}
-            </span>
-            <button
-              className={iconBtnCls}
-              aria-label="모델 목록 새로고침"
-              title="모델 목록 새로고침"
-              onClick={() => {
-                if (!catalogLoading) refresh();
-              }}
-            >
-              <RefreshCw size={14} className={catalogLoading ? 'animate-spin' : ''} />
-            </button>
-          </div>
-        </div>
+          {engine && profiles ? (
+            <>
+              <EngineTabs value={engine} engines={engines} onChange={(e) => void patch({ engine: e })} />
+              <div className="mt-1">
+                {PROFILES.map((profile) => (
+                  <ProfileRow
+                    key={profile.id}
+                    title={profile.title}
+                    subtitle={profile.subtitle}
+                    engine={engine}
+                    catalog={catalog}
+                    loading={catalogLoading && !catalog}
+                    error={engineError}
+                    model={profiles[modelKey(profile.id)]}
+                    effort={profiles[effortKey(profile.id)]}
+                    expanded={expanded === profile.id}
+                    onToggle={() => setExpanded((current) => current === profile.id ? null : profile.id)}
+                    onModel={(model) => void patch({
+                      [engine]: {
+                        [modelKey(profile.id)]: model.value,
+                        [effortKey(profile.id)]: effortAfterModelChange(profiles[effortKey(profile.id)], model),
+                      },
+                    })}
+                    onEffort={(value) => void patch({ [engine]: { [effortKey(profile.id)]: value } })}
+                  />
+                ))}
+                <p className="px-3 pt-1 text-[12px] text-fg-muted">대화·설명 카드는 기본적으로 빠른 작업 모델을 사용하며, 대화에서 별도로 선택한 모델이 있으면 그 설정을 따릅니다.</p>
+                <p className="px-3 pt-1 text-[12px] text-fg-muted">퀴즈의 새 문제 생성은 깊은 작업 모델을 사용합니다. 보기 선택·정답 확인·다시 풀기와 논문 목록 내보내기는 AI를 호출하지 않습니다.</p>
+              </div>
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-line px-2 pt-2">
+                <span className="min-w-0 text-[12px] text-fg-muted">{status}</span>
+                <button className={iconBtnCls} aria-label="모델 목록 새로고침" disabled={catalogLoading} onClick={refresh}>
+                  <RefreshCw size={14} aria-hidden />
+                </button>
+              </div>
+            </>
+          ) : settingsError ? (
+            <div className="p-2">
+              <p role="alert" className="text-danger">{settingsError}</p>
+              <button className="library-quiet" onClick={loadSettings}>다시 시도</button>
+            </div>
+          ) : <p role="status" className="p-2 text-fg-muted">AI 설정을 불러오는 중…</p>}
+        </section>
       )}
     </div>
   );

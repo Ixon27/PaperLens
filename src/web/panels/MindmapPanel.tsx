@@ -279,10 +279,9 @@ function MindmapInner() {
                 ? 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-inverse bg-inverse px-2 text-[12px] text-inverse-fg transition-[transform,background-color,color,border-color,opacity] duration-150 ease-out hover:opacity-90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50'
                 : btn
             }
-            aria-pressed={big}
             onClick={() => setPdfMode(big ? 'split' : 'full-panel')}
           >
-            크게 보기
+            {big ? 'PDF와 함께 보기' : '크게 보기'}
           </button>
           <button ref={button} className={btn} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
             {expanded ? '닫기 (Esc)' : '전체 화면'}

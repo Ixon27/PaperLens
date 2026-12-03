@@ -1,8 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Link } from 'wouter';
 import {
   ArrowLeft,
+  Check,
+  ChevronDown,
+  Download,
   ChartScatter,
+  FileText,
   FileSearch,
   GraduationCap,
   GitFork,
@@ -10,22 +14,21 @@ import {
   Languages,
   MessagesSquare,
   Network,
-  PanelRightClose,
-  PanelRightOpen,
+  Pencil,
+  Presentation,
   Quote,
-  type LucideIcon,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { FIELD_LABELS } from '../../shared/fields';
 import { api } from '../api';
-import { AiUsageNotice } from '../components/AiUsageNotice';
 import { ComparisonSourceNavigation } from '../components/ComparisonDialog';
 import { PresentationPanel } from '../panels/PresentationPanel';
 import { SearchHighlightNavigation } from '../components/SearchHighlightNavigation';
-import { btnCls, chipCls, ghostBtnCls } from '../components/Dialog';
+import { primaryBtnCls } from '../components/Dialog';
 import { ExportDialog } from '../components/ExportDialog';
 import { FieldConfirmBar } from '../components/FieldConfirmBar';
 import { JobBar, Spinner } from '../components/JobBar';
-import { LiquidDrop } from '../components/LiquidDrop';
 import { MetadataDialog } from '../components/MetadataDialog';
 import { useToast } from '../components/Toast';
 import { AnalysisPanel } from '../panels/AnalysisPanel';
@@ -43,83 +46,100 @@ import { useJob, type JobHandle } from '../state/useJob';
 import { useViewer, ViewerProvider, type TabId } from '../state/viewer';
 import type { PaperDto } from '../types';
 import { authorShort } from './Library';
+import './Workspace.css';
 
 const FiguresPanel = lazy(() => import('../panels/FiguresPanel').then((m) => ({ default: m.FiguresPanel })));
 
-const TABS: { id: TabId; label: string; Icon: LucideIcon; needsText: boolean }[] = [
-  { id: 'overview', label: '요약·토론', Icon: MessagesSquare, needsText: true },
-  { id: 'analysis', label: 'Deep Research', Icon: FileSearch, needsText: true },
-  { id: 'figures', label: '그림', Icon: ChartScatter, needsText: true },
-  { id: 'mindmap', label: '마인드맵', Icon: Network, needsText: true },
-  { id: 'quiz', label: '퀴즈', Icon: GraduationCap, needsText: true },
-  { id: 'presentation', label: '발표 준비', Icon: FileSearch, needsText: true },
-  { id: 'lineage', label: '계보', Icon: GitFork, needsText: true },
-  { id: 'citations', label: '인용·관련', Icon: Quote, needsText: true },
-  { id: 'highlights', label: '하이라이트', Icon: Highlighter, needsText: false },
-];
-
-const PANELS: Record<TabId, () => ReactNode> = {
-  overview: () => <OverviewPanel />,
-  analysis: () => <AnalysisPanel />,
-  figures: () => <Suspense fallback={<Spinner text="불러오는 중…" />}><FiguresPanel /></Suspense>,
-  mindmap: () => <MindmapPanel />,
-  quiz: () => <QuizPanel />,
-  presentation: () => <PresentationPanel />,
-  lineage: () => <LineagePanel />,
-  citations: () => <CitationsPanel />,
-  highlights: () => <HighlightsPanel />,
-};
+const PANELS = [
+  { id: 'highlights', label: '하이라이트·메모', Panel: HighlightsPanel },
+  { id: 'overview', label: '요약·토론', Icon: MessagesSquare, Panel: OverviewPanel },
+  { id: 'analysis', label: '심층 분석', Icon: FileSearch, Panel: AnalysisPanel },
+  { id: 'figures', label: '그림·표', Icon: ChartScatter, Panel: FiguresPanel },
+  { id: 'mindmap', label: '마인드맵', Icon: Network, Panel: MindmapPanel },
+  { id: 'quiz', label: '퀴즈', Icon: GraduationCap, Panel: QuizPanel },
+  { id: 'presentation', label: '발표 준비', Icon: Presentation, Panel: PresentationPanel },
+  { id: 'lineage', label: '인용 계보', Icon: GitFork, Panel: LineagePanel },
+  { id: 'citations', label: '인용·관련 논문', Icon: Quote, Panel: CitationsPanel },
+] as const;
+const [, ...TOOLS] = PANELS;
 
 /** Reading column share of the window, kept separately for with and without the translation pane. */
 const SPLIT_KEY = 'pr.split';
 const SPLIT_TR_KEY = 'pr.split.tr';
 /** PDF share of the PDF + translation pair. */
 const TR_SPLIT_KEY = 'pr.trSplit';
-const MIN_PANEL_PX = 360;
-const SCAN_TEXT = '글자를 인식할 수 없는 스캔 PDF라 AI 기능을 쓸 수 없습니다';
+const SCAN_TEXT = '텍스트를 읽을 수 없는 PDF입니다. 이 도구를 사용하려면 텍스트가 있는 PDF가 필요합니다.';
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-function storedFraction(key: string, fallback: number, lo: number, hi: number): number {
-  const v = parseFloat(localStorage.getItem(key) ?? '');
-  return Number.isFinite(v) && v > lo && v < hi ? v : fallback;
+function storedFraction(key: string, fallback: number, min: number, max: number): number {
+  const value = parseFloat(localStorage.getItem(key) ?? '');
+  return Number.isFinite(value) ? clamp(value, min, max) : fallback;
 }
 
-/** Follow a pointer drag on window until release. */
-function trackDrag(onMove: (ev: PointerEvent) => void, onEnd: () => void) {
-  const up = () => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', up);
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-    onEnd();
-  };
-  document.body.style.cursor = 'col-resize';
-  document.body.style.userSelect = 'none';
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', up);
-}
-
-function Separator({ active, hidden, onPointerDown }: { active: boolean; hidden?: boolean; onPointerDown(e: ReactPointerEvent<HTMLDivElement>): void }) {
+function Separator({ value, min, max, label, controls, onChange, storageKey }: {
+  value: number;
+  min: number;
+  max: number;
+  label: string;
+  controls: string;
+  onChange(value: number): void;
+  storageKey: string;
+}) {
+  const drag = useRef<{ id: number; x: number; available: number; start: number; value: number } | null>(null);
   return (
     <div
+      className="reader-separator"
       role="separator"
       aria-orientation="vertical"
-      onPointerDown={onPointerDown}
-      className={`group relative w-2 shrink-0 cursor-col-resize ${hidden ? 'pointer-events-none opacity-0' : ''}`}
-    >
-      <div className={`absolute inset-y-0 left-1/2 w-px -translate-x-1/2 transition-colors duration-150 ${active ? 'bg-accent' : 'bg-line group-hover:bg-accent'}`} />
-    </div>
+      aria-label={label}
+      aria-controls={controls}
+      aria-valuemin={min * 100}
+      aria-valuemax={max * 100}
+      aria-valuenow={Math.round(value * 100)}
+      aria-valuetext={`${Math.round(value * 100)}%`}
+      tabIndex={0}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || !event.isPrimary) return;
+        const separator = event.currentTarget;
+        const available = (separator.parentElement?.clientWidth ?? 0) - separator.offsetWidth;
+        if (available <= 0) return;
+        event.preventDefault();
+        separator.focus({ preventScroll: true });
+        separator.setPointerCapture(event.pointerId);
+        drag.current = { id: event.pointerId, x: event.clientX, available, start: value, value };
+      }}
+      onPointerMove={(event) => {
+        const active = drag.current;
+        if (active?.id !== event.pointerId) return;
+        active.value = clamp(active.start + (event.clientX - active.x) / active.available, min, max);
+        onChange(active.value);
+      }}
+      onLostPointerCapture={(event) => {
+        if (drag.current?.id !== event.pointerId) return;
+        localStorage.setItem(storageKey, String(drag.current.value));
+        drag.current = null;
+      }}
+      onKeyDown={(event) => {
+        const next = event.key === 'ArrowLeft' ? value - 0.025 : event.key === 'ArrowRight' ? value + 0.025 : event.key === 'Home' ? min : event.key === 'End' ? max : null;
+        if (next === null) return;
+        event.preventDefault();
+        const bounded = clamp(next, min, max);
+        onChange(bounded);
+        localStorage.setItem(storageKey, String(bounded));
+      }}
+    />
   );
 }
 
-export function Workspace({ id }: { id: string }) {
+export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?: string }) {
   const [paper, setPaper] = useState<PaperDto | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const reloadPaper = useCallback(async () => {
     try {
       setPaper(await api<PaperDto>(`/api/papers/${id}`));
+      setError(null);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -129,188 +149,222 @@ export function Workspace({ id }: { id: string }) {
     void reloadPaper();
   }, [reloadPaper]);
 
-  if (error) return <div className="p-8 text-[14px] text-danger">{error}</div>;
-  if (!paper) return <div className="p-8 text-[13px] text-fg-muted">불러오는 중…</div>;
+  if (!paper) {
+    return (
+      <div className="p-6">
+        <Link href={libraryHref} className="reader-button"><ArrowLeft size={16} aria-hidden="true" />라이브러리</Link>
+        {error ? (
+          <p className="mt-4 text-danger" role="alert">
+            {error} <button className="ml-2 underline" onClick={() => void reloadPaper()}>다시 시도</button>
+          </p>
+        ) : <p className="mt-4 text-fg-muted" role="status">논문을 불러오는 중…</p>}
+      </div>
+    );
+  }
   return (
     <ViewerProvider>
       <PaperProvider paper={paper} reloadPaper={reloadPaper}>
         <SyncHoverProvider>
-          <WorkspaceInner />
+          <WorkspaceInner libraryHref={libraryHref} reloadError={error} />
         </SyncHoverProvider>
       </PaperProvider>
     </ViewerProvider>
   );
 }
 
-function WorkspaceInner() {
+function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; reloadError: string | null }) {
   const { paper, reloadPaper, noText } = usePaper();
-  const { tab, pdfMode, setPdfMode, showTranslation, setShowTranslation, sidebarOpen } = useViewer();
+  const { tab, setTab, pdfMode, setPdfMode, showTranslation, setShowTranslation, sidebarOpen, setSidebarOpen } = useViewer();
   const [metaOpen, setMetaOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [splits, setSplits] = useState(() => ({
-    plain: storedFraction(SPLIT_KEY, 0.58, 0.15, 0.9),
-    tr: storedFraction(SPLIT_TR_KEY, 0.7, 0.15, 0.95),
-  }));
-  const split = showTranslation ? splits.tr : splits.plain;
-  const [trSplit, setTrSplit] = useState(() => clamp(storedFraction(TR_SPLIT_KEY, 0.5, 0, 1), 0.3, 0.7));
-  const [visited, setVisited] = useState<Set<TabId>>(() => new Set([tab]));
-  const [dragging, setDragging] = useState<'main' | 'reading' | null>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const pdfColRef = useRef<HTMLDivElement>(null);
-  const readRef = useRef<HTMLDivElement>(null);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [visited, setVisited] = useState<Set<TabId>>(() => new Set());
+  const [translationVisited, setTranslationVisited] = useState(false);
+  const [plainSplit, setPlainSplit] = useState(() => storedFraction(SPLIT_KEY, 0.64, 0.35, 0.75));
+  const [pairedSplit, setPairedSplit] = useState(() => storedFraction(SPLIT_TR_KEY, 0.7, 0.5, 0.75));
+  const [trSplit, setTrSplit] = useState(() => storedFraction(TR_SPLIT_KEY, 0.5, 0.3, 0.7));
+  const notesButton = useRef<HTMLButtonElement>(null);
+  const toolsButton = useRef<HTMLButtonElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const sourceRef = useRef<HTMLDivElement>(null);
+  const panelHeading = useRef<HTMLHeadingElement>(null);
+  const focusPanel = useRef(false);
 
-  useEffect(() => {
-    setVisited((s) => (s.has(tab) ? s : new Set(s).add(tab)));
-  }, [tab]);
-
-  // Import job (PDF download / extraction) — refresh the paper when it ends.
   const importJob = useJob('import', { onFinish: () => void reloadPaper() });
+  const notesOpen = sidebarOpen && tab === 'highlights';
+  const fullPanel = sidebarOpen && pdfMode === 'full-panel';
+  const translationUnavailable = !paper.hasPdf ? 'PDF를 추가하면 번역을 볼 수 있습니다.' : noText ? SCAN_TEXT : null;
+  const translationOpen = !translationUnavailable && showTranslation;
+  const translationVisible = translationOpen && !fullPanel;
+  const split = translationOpen ? pairedSplit : plainSplit;
+  const panelLabel = PANELS.find((panel) => panel.id === tab)!.label;
+  const meta = [authorShort(paper), paper.year, paper.journal, paper.field && FIELD_LABELS[paper.field]].filter(Boolean).join(' · ');
 
-  // Reading column | panel.
-  const startDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const body = bodyRef.current;
-    if (!body) return;
-    const rect = body.getBoundingClientRect();
-    const which = showTranslation ? 'tr' : 'plain';
-    const minLeft = showTranslation ? 480 : 240;
-    let value = split;
-    setDragging('main');
-    trackDrag(
-      (ev) => {
-        value = Math.min(Math.max(ev.clientX - rect.left, minLeft), rect.width - MIN_PANEL_PX) / rect.width;
-        setSplits((s) => ({ ...s, [which]: value }));
-      },
-      () => {
-        setDragging(null);
-        localStorage.setItem(which === 'tr' ? SPLIT_TR_KEY : SPLIT_KEY, String(value));
-      },
-    );
-  };
-
-  // PDF | translation.
-  const startReadingDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const area = readRef.current;
-    if (!area) return;
-    const rect = area.getBoundingClientRect();
-    let value = trSplit;
-    setDragging('reading');
-    trackDrag(
-      (ev) => {
-        value = clamp((ev.clientX - rect.left) / rect.width, 0.3, 0.7);
-        setTrSplit(value);
-      },
-      () => {
-        setDragging(null);
-        localStorage.setItem(TR_SPLIT_KEY, String(value));
-      },
-    );
-  };
-
-  const meta = [authorShort(paper), paper.year, paper.journal].filter(Boolean).join(' · ');
-  const showSidebar = sidebarOpen;
-  const fullPanel = pdfMode === 'full-panel';
-
-  // The hidden reading column keeps its layout (no PDF.js re-render) but must not take focus.
-  useEffect(() => {
-    if (pdfColRef.current) pdfColRef.current.inert = fullPanel;
+  useLayoutEffect(() => {
+    if (sourceRef.current) sourceRef.current.inert = fullPanel;
   }, [fullPanel]);
 
-  // Closing the sidebar while a panel fills the window brings the PDF back.
+  useLayoutEffect(() => {
+    if (!sidebarOpen) return;
+    setVisited((panels) => panels.has(tab) ? panels : new Set(panels).add(tab));
+    if (focusPanel.current) {
+      focusPanel.current = false;
+      panelHeading.current?.focus({ preventScroll: true });
+    }
+  }, [tab, sidebarOpen]);
+
+  useLayoutEffect(() => {
+    if (translationOpen) setTranslationVisited(true);
+  }, [translationOpen]);
+
   useEffect(() => {
-    if (!sidebarOpen && fullPanel) setPdfMode('split');
-  }, [sidebarOpen, fullPanel, setPdfMode]);
+    if (!toolsOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!toolsRef.current?.contains(event.target as Node)) setToolsOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [toolsOpen]);
+
+  const openPanel = (id: TabId) => {
+    setToolsOpen(false);
+    if (sidebarOpen && tab === id) {
+      panelHeading.current?.focus({ preventScroll: true });
+      return;
+    }
+    focusPanel.current = true;
+    setTab(id);
+    setSidebarOpen(true);
+  };
+
+  const closePanel = () => {
+    setPdfMode('split');
+    setSidebarOpen(false);
+    (notesOpen ? notesButton : toolsButton).current?.focus({ preventScroll: true });
+  };
+
+  const openDocumentAction = (action: () => void) => {
+    toolsButton.current?.focus({ preventScroll: true });
+    setToolsOpen(false);
+    action();
+  };
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="reader-workspace">
       <ComparisonSourceNavigation />
       <SearchHighlightNavigation />
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-surface px-3">
-        <Link href="/" className={`${ghostBtnCls} shrink-0`}>
-          <ArrowLeft size={15} />
-          라이브러리
+      <header className="reader-header">
+        <Link href={libraryHref} className="reader-button reader-back">
+          <ArrowLeft size={16} aria-hidden="true" />
+          <span>라이브러리</span>
         </Link>
-        <div className="h-5 w-px shrink-0 bg-line" />
-        <button className="min-w-0 flex-1 truncate rounded-md px-1 text-left text-[14px] font-semibold text-fg hover:text-accent" title="논문 정보 수정" onClick={() => setMetaOpen(true)}>
-          {paper.title}
-          {meta && <span className="ml-2 font-normal text-fg-muted">{meta}</span>}
-        </button>
-        <button
-          className={`inline-flex h-7 shrink-0 items-center rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap transition-opacity duration-150 hover:opacity-80 ${
-            paper.field ? 'bg-accent-soft text-accent' : 'bg-warning-soft text-warning'
-          }`}
-          title="분야 바꾸기"
-          onClick={() => setMetaOpen(true)}
-        >
-          {paper.field ? FIELD_LABELS[paper.field] : '분야 미정'}
-        </button>
-        <button className={`${chipCls(showTranslation)} shrink-0`} aria-pressed={showTranslation} onClick={() => setShowTranslation(!showTranslation)}>
-          <Languages size={14} />
-          나란히 번역
-        </button>
-        <button className={`${btnCls} shrink-0`} onClick={() => setExportOpen(true)}>
-          내보내기
-        </button>
-        <button className={`${ghostBtnCls} shrink-0`} onClick={() => setMetaOpen(true)}>
-          정보 수정
-        </button>
-      </div>
-      {paper.field === null && <FieldConfirmBar key={paper.id} />}
-      {(!paper.status.analysis && paper.field === null) && <div className="border-b border-line px-3 py-2"><AiUsageNotice profile="quick" detail="분야 판별과 분야 확인 후 저장된 결과가 없는 요약·핵심 용어 자동 생성에도 AI 사용량이 듭니다." /></div>}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <div ref={bodyRef} className="relative flex min-w-0 flex-1 overflow-hidden">
+        <div className="reader-identity">
+          <h1 title={paper.title}>{paper.title}</h1>
+          {meta && <p title={meta}>{meta}</p>}
+        </div>
+        <div className="reader-actions">
+          <button ref={notesButton} className="reader-button reader-notes-toggle" aria-label="하이라이트·메모" aria-expanded={notesOpen} aria-controls="reader-notes" onClick={() => notesOpen ? closePanel() : openPanel('highlights')}>
+            <Highlighter size={16} aria-hidden="true" />
+            메모
+          </button>
           <div
-            ref={pdfColRef}
-            aria-hidden={fullPanel || undefined}
-            className="pr-fade-in flex min-w-0 shrink-0 transition-[transform,opacity] duration-[380ms] ease-in-out motion-reduce:transition-none"
-            style={{
-              // The panel keeps its minimum width: the reading column gives way on narrow windows.
-              width: showSidebar ? `min(calc(${split * 100}% - 4px), calc(100% - ${MIN_PANEL_PX + 8}px))` : '100%',
-              transform: fullPanel ? 'translateX(-32px)' : undefined,
-              opacity: fullPanel ? 0 : 1,
-              pointerEvents: fullPanel ? 'none' : undefined,
+            className="reader-tools"
+            ref={toolsRef}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false);
+            }}
+            onKeyDown={(event) => {
+              if (!toolsOpen || event.key !== 'Escape') return;
+              event.preventDefault();
+              event.stopPropagation();
+              toolsButton.current?.focus({ preventScroll: true });
+              setToolsOpen(false);
             }}
           >
-            <div ref={readRef} className="flex h-full min-w-0 flex-1">
-              <div className="h-full min-w-0 shrink-0" style={{ width: showTranslation ? `calc(${trSplit * 100}% - 4px)` : '100%' }}>
-                {paper.hasPdf ? <PdfPane /> : <PdfDropZone importJob={importJob} />}
+            <button ref={toolsButton} className="reader-button" aria-expanded={toolsOpen} aria-controls="reader-tools-list" onClick={() => setToolsOpen((open) => !open)}>
+              <SlidersHorizontal size={16} aria-hidden="true" />도구<ChevronDown className="reader-tool-chevron" size={14} aria-hidden="true" />
+            </button>
+            <div id="reader-tools-list" className="reader-tools-list" hidden={!toolsOpen}>
+              <div className="reader-tool-group" role="group" aria-label="읽기 도구">
+                <p>읽기 도구</p>
+                <button
+                  aria-pressed={translationVisible}
+                  aria-controls={translationOpen ? 'reader-translation' : undefined}
+                  aria-describedby={translationUnavailable ? 'reader-translation-message' : undefined}
+                  aria-disabled={!!translationUnavailable || undefined}
+                  onClick={() => {
+                    if (translationUnavailable) return;
+                    openDocumentAction(() => {
+                      if (!translationVisible) setPdfMode('split');
+                      setShowTranslation(!translationVisible);
+                    });
+                  }}
+                >
+                  <Languages size={16} aria-hidden="true" />번역 보기
+                  {translationVisible && <Check className="reader-tool-check" size={15} aria-hidden="true" />}
+                </button>
+                {translationUnavailable && <small id="reader-translation-message">{translationUnavailable}</small>}
+                {TOOLS.map(({ id, label, Icon }) => (
+                  <button key={id} aria-current={sidebarOpen && tab === id ? 'true' : undefined} aria-controls="reader-panels" onClick={() => openPanel(id)}>
+                    <Icon size={16} aria-hidden="true" />{label}
+                    {sidebarOpen && tab === id && <Check className="reader-tool-check" size={15} aria-hidden="true" />}
+                  </button>
+                ))}
               </div>
-              {showTranslation && (
-                <>
-                  <Separator active={dragging === 'reading'} onPointerDown={startReadingDrag} />
-                  <div className="h-full min-w-0 flex-1 bg-surface">
-                    {!paper.hasPdf ? <Blocked text="PDF를 먼저 추가하세요" /> : noText ? <Blocked text={SCAN_TEXT} /> : <TranslationPane />}
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-          {showSidebar && <Separator active={dragging === 'main'} hidden={fullPanel} onPointerDown={startDrag} />}
-          {/* Closed, the panels stay mounted (hidden) so chats and jobs keep their state. */}
-          <div
-            className={`pr-panel-enter absolute inset-y-0 right-0 flex flex-col bg-surface ${showSidebar ? '' : 'hidden'} ${
-              dragging === 'main' ? '' : 'transition-[width] duration-[380ms] ease-in-out motion-reduce:transition-none'
-            }`}
-            style={{ width: fullPanel ? '100%' : `calc(${(1 - split) * 100}% - 4px)`, minWidth: MIN_PANEL_PX }}
-          >
-            <div className="relative min-h-0 flex-1">
-              {TABS.map((t) => {
-                if (!visited.has(t.id)) return null;
-                let body: ReactNode;
-                if (!paper.hasPdf) body = <Blocked text="PDF를 먼저 추가하세요" />;
-                else if (noText && t.needsText) body = <Blocked text={SCAN_TEXT} />;
-                else body = PANELS[t.id]();
-                return (
-                  <div key={t.id} role="region" aria-label={t.label} className="absolute inset-0 overflow-y-auto" hidden={tab !== t.id} data-tab={t.id}>
-                    {body}
-                  </div>
-                );
-              })}
+              <div className="reader-tool-group" role="group" aria-label="논문 관리">
+                <p>논문 관리</p>
+                <button onClick={() => openDocumentAction(() => setMetaOpen(true))}><Pencil size={16} aria-hidden="true" />정보 수정</button>
+                <button onClick={() => openDocumentAction(() => setExportOpen(true))}><Download size={16} aria-hidden="true" />내보내기</button>
+              </div>
             </div>
           </div>
         </div>
-        <SidebarRail />
+      </header>
+      {reloadError && (
+        <p className="border-b border-line px-4 py-2 text-danger" role="alert">
+          논문 정보를 새로 불러오지 못했습니다. {reloadError} <button className="ml-2 underline" onClick={() => void reloadPaper()}>다시 시도</button>
+        </p>
+      )}
+      {paper.field === null && <FieldConfirmBar key={paper.id} />}
+      <div
+        className="reader-stage"
+        data-panel={sidebarOpen || undefined}
+        data-translation={translationOpen || undefined}
+        data-full-panel={fullPanel || undefined}
+        style={{ '--reader-split': `${split * 100}fr`, '--reader-rest': `${(1 - split) * 100}fr`, '--reader-pdf-split': `${trSplit * 100}fr`, '--reader-translation-rest': `${(1 - trSplit) * 100}fr` } as CSSProperties}
+      >
+        <div className="reader-source" id="reader-source" ref={sourceRef} aria-hidden={fullPanel || undefined}>
+          <div className="reader-pdf" id="reader-pdf">
+            {paper.hasPdf ? <PdfPane /> : <PdfDropZone importJob={importJob} />}
+          </div>
+          {translationOpen && <Separator value={trSplit} min={0.3} max={0.7} label="원문 너비" controls="reader-pdf" onChange={setTrSplit} storageKey={TR_SPLIT_KEY} />}
+          {(translationOpen || translationVisited) && (
+            <section className="reader-translation" id="reader-translation" aria-label="번역" hidden={!translationOpen}>
+              <TranslationPane visible={translationVisible} />
+            </section>
+          )}
+        </div>
+        {sidebarOpen && !fullPanel && (
+          <Separator value={split} min={translationOpen ? 0.5 : 0.35} max={0.75} label="읽기 영역 너비" controls="reader-source" onChange={translationOpen ? setPairedSplit : setPlainSplit} storageKey={translationOpen ? SPLIT_TR_KEY : SPLIT_KEY} />
+        )}
+        <section className="reader-panels" id="reader-panels" aria-labelledby="reader-panel-title" hidden={!sidebarOpen}>
+          <header className="reader-panel-header">
+            <h2 id="reader-panel-title" ref={panelHeading} tabIndex={-1}>{panelLabel}</h2>
+            <button className="reader-button reader-icon-button" onClick={closePanel} aria-label={`${panelLabel} 닫기`} title="패널 닫기"><X size={17} aria-hidden="true" /></button>
+          </header>
+          <div className="reader-panel-content">
+            {PANELS.map(({ id, Panel }) => (
+              <div key={id} id={id === 'highlights' ? 'reader-notes' : undefined} hidden={tab !== id} data-tab={id}>
+                {((sidebarOpen && tab === id) || visited.has(id)) && (
+                  id === 'highlights' ? <HighlightsPanel />
+                  : !paper.hasPdf ? <Blocked text="PDF를 먼저 추가해 주세요." />
+                  : noText ? <Blocked text={SCAN_TEXT} />
+                  : <Suspense fallback={<Spinner text="불러오는 중…" />}><Panel /></Suspense>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
       </div>
       {metaOpen && <MetadataDialog paper={paper} onClose={() => setMetaOpen(false)} onSaved={() => void reloadPaper()} />}
       {exportOpen && <ExportDialog onClose={() => setExportOpen(false)} />}
@@ -318,86 +372,19 @@ function WorkspaceInner() {
   );
 }
 
-/** Panel switcher right of the window: icon buttons with hover labels, and the sidebar toggle. */
-function SidebarRail() {
-  const { tab, setTab, sidebarOpen, setSidebarOpen } = useViewer();
-  return (
-    <nav aria-label="우측 사이드바" className="flex w-12 shrink-0 flex-col items-center gap-1 border-l border-line bg-surface py-2">
-      <RailButton label={sidebarOpen ? '우측 사이드바 닫기' : '우측 사이드바 열기'} expanded={sidebarOpen} onClick={() => setSidebarOpen(!sidebarOpen)}>
-        {sidebarOpen ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
-      </RailButton>
-      <div className="my-1 h-px w-6 bg-line" />
-      {TABS.map(({ id, label, Icon }) => (
-        <RailButton
-          key={id}
-          id={id}
-          label={label}
-          active={sidebarOpen && tab === id}
-          onClick={() => {
-            setTab(id);
-            setSidebarOpen(true);
-          }}
-        >
-          <Icon size={17} />
-        </RailButton>
-      ))}
-    </nav>
-  );
-}
-
-function RailButton({
-  id,
-  label,
-  active,
-  expanded,
-  onClick,
-  children,
-}: {
-  id?: TabId;
-  label: string;
-  /** Tab buttons only: the open panel. */
-  active?: boolean;
-  /** The sidebar toggle only. */
-  expanded?: boolean;
-  onClick(): void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      className={`group relative grid h-9 w-9 place-items-center rounded-lg transition-colors duration-150 ${
-        active ? 'bg-accent-soft text-accent' : 'text-fg-muted hover:bg-hover hover:text-fg'
-      }`}
-      aria-label={label}
-      aria-pressed={active}
-      aria-expanded={expanded}
-      data-tab-id={id}
-      onClick={onClick}
-    >
-      {children}
-      <span
-        role="tooltip"
-        className="pointer-events-none absolute top-1/2 right-full z-50 mr-2 -translate-y-1/2 rounded-md bg-inverse px-2 py-1 text-[12px] font-medium whitespace-nowrap text-inverse-fg opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-hover:delay-300 group-focus-visible:opacity-100"
-      >
-        {label}
-      </span>
-    </button>
-  );
-}
-
 function Blocked({ text }: { text: string }) {
-  return <div className="p-6 text-[13px] text-fg-muted">{text}</div>;
+  return <p className="reader-blocked">{text}</p>;
 }
 
 function PdfDropZone({ importJob }: { importJob: JobHandle }) {
   const { paper, reloadPaper } = usePaper();
   const [over, setOver] = useState(false);
-  const [dropAt, setDropAt] = useState<{ x: number; y: number; key: number } | null>(null);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const toast = useToast();
 
   const upload = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || uploading) return;
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
       toast('PDF 파일만 붙일 수 있습니다', { tone: 'error' });
       return;
@@ -428,32 +415,30 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
 
   return (
     <div
-      className={`relative m-4 flex h-[calc(100%-2rem)] flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed p-8 text-center transition-colors duration-150 ${
-        over ? 'border-accent/60 bg-accent-soft' : 'border-line-strong bg-surface'
-      }`}
+      className="reader-dropzone"
+      data-over={over || undefined}
+      aria-busy={uploading}
       onDragOver={(e) => {
         e.preventDefault();
-        setOver(true);
+        if (!uploading) setOver(true);
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
-        const rect = e.currentTarget.getBoundingClientRect();
-        setDropAt({ x: e.clientX - rect.left, y: e.clientY - rect.top, key: Date.now() });
         setOver(false);
         void upload(e.dataTransfer.files[0]);
       }}
       data-testid="pdf-dropzone"
     >
-      <LiquidDrop active={over} dropAt={dropAt} />
-      <div className="relative flex flex-col items-center gap-3">
+      <div className="reader-empty">
+        <FileText size={28} strokeWidth={1.5} aria-hidden="true" />
+        <h2>PDF를 추가하세요</h2>
+        <p>이 논문에 첨부할 PDF를 선택하거나 여기에 끌어다 놓으세요.</p>
         {importJob.job?.message && importJob.job.status === 'done' && <div className="text-[13px] text-warning">{importJob.job.message}</div>}
         {importJob.job?.status === 'error' && <div className="text-[13px] text-danger">{importJob.job.error}</div>}
-        <div className="text-[15px] font-semibold text-fg">PDF를 여기에 끌어다 놓으세요</div>
-        <div className="text-[12.5px] text-fg-muted">가지고 있는 PDF를 이 논문에 연결합니다.</div>
-        <button className={btnCls} disabled={uploading} onClick={() => fileRef.current?.click()}>
+        <button className={primaryBtnCls} disabled={uploading} onClick={() => fileRef.current?.click()}>
           {uploading ? '올리는 중…' : 'PDF 선택'}
         </button>
         <input
@@ -466,7 +451,7 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
             e.target.value = '';
           }}
         />
-        <button className="text-[12px] text-fg-dim underline hover:text-fg" onClick={() => void reloadPaper()}>
+        <button className="reader-button" disabled={uploading} onClick={() => void reloadPaper()}>
           다시 확인
         </button>
       </div>

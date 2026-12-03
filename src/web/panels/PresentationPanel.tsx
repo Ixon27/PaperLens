@@ -84,7 +84,7 @@ export function PresentationPanel() {
     <div className="space-y-2 border-b border-line px-3 py-3">
       <h2 className="text-[14px] font-semibold text-fg">논문 발표 준비</h2>
       <p className="text-[12.5px] text-fg-muted">발표 시간에 맞춘 슬라이드 개요·발표 대본·예상 질문을 만듭니다. 질의응답 시간은 별도입니다. PPTX는 만들지 않습니다.</p>
-      <p className="text-[12px] text-fg-dim">논문 원문과 이미 저장된 분석만 사용하며 Deep Research를 새로 실행하지 않습니다. 생성에 성공하면 자동 저장되고, 동기화가 켜져 있으면 논문과 함께 동기화됩니다. 다시 만들면 이전 발표 자료를 교체합니다.</p>
+      <p className="text-[12px] text-fg-dim">논문 원문과 이미 저장된 분석만 사용하며 심층 분석을 새로 실행하지 않습니다. 생성에 성공하면 자동 저장되고, 동기화가 켜져 있으면 논문과 함께 동기화됩니다. 다시 만들면 이전 발표 자료를 교체합니다.</p>
       {data && <p className="text-[12px] text-fg-muted">이번 생성에 사용할 자료: {presentationAnalysisLabel(data.analysis)}</p>}
       <AiUsageNotice profile="heavy" requests={1} detail="개요·대본·예상 질문을 한 번에 요청합니다. 저장된 자료 보기와 Markdown 내보내기는 AI를 쓰지 않습니다." />
       <div className="flex flex-wrap items-end gap-2">

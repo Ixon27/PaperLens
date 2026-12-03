@@ -5,10 +5,28 @@ export interface DesktopInfo {
   logDir: string;
 }
 
+/** Top-left coordinates and a uniform corner radius in renderer CSS pixels. */
+export interface LibraryGlassRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  radius: number;
+}
+
+export interface LibraryGlassFrames {
+  sidebar: LibraryGlassRect | null;
+  tools: LibraryGlassRect | null;
+}
+
+export const LIBRARY_GLASS_PRELOAD_FLAG = '--paper-reader-library-glass';
+
 export const IPC = {
   chooseDirectory: 'paper-reader:choose-directory',
   getInfo: 'paper-reader:get-info',
   getTheme: 'paper-reader:get-theme',
+  libraryGlassFrames: 'paper-reader:library-glass-frames',
+  libraryGlassInvalidated: 'paper-reader:library-glass-invalidated',
   openSettings: 'paper-reader:open-settings',
   reveal: 'paper-reader:reveal',
   setTheme: 'paper-reader:set-theme',

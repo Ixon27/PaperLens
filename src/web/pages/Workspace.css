@@ -1,0 +1,200 @@
+.reader-workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--pr-surface);
+}
+
+.reader-header {
+  display: grid;
+  grid-template: 'back identity actions' / auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--pr-line);
+}
+
+.reader-back { grid-area: back; justify-self: start; }
+.reader-identity { grid-area: identity; min-width: 0; }
+.reader-actions { grid-area: actions; display: flex; align-items: center; gap: 4px; }
+
+.reader-identity h1,
+.reader-identity p {
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.reader-identity h1 { font-size: 16px; font-weight: 600; }
+.reader-identity p { margin-top: 2px; color: var(--pr-fg-muted); font-size: 12px; }
+
+.reader-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--pr-fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.reader-button:disabled { opacity: .5; }
+.reader-button:hover:not(:disabled), .reader-button[aria-expanded='true'] { background: var(--pr-hover); color: var(--pr-fg); }
+.reader-notes-toggle[aria-expanded='true'] { background: var(--pr-accent-soft); color: var(--pr-accent); }
+.reader-icon-button { min-width: 32px; padding: 0; }
+.reader-tools { position: relative; }
+.reader-tools > button[aria-expanded='true'] .reader-tool-chevron { transform: rotate(180deg); }
+
+.reader-tools-list {
+  position: absolute;
+  z-index: 60;
+  inset: calc(100% + 6px) 0 auto auto;
+  width: min(15.5rem, calc(100vw - 2rem));
+  max-height: min(33rem, calc(100dvh - 10rem));
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--pr-line-strong);
+  border-radius: 8px;
+  background: var(--pr-raised);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .14);
+}
+
+.reader-tool-group + .reader-tool-group { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--pr-line); }
+.reader-tool-group p, .reader-tool-group small { display: block; padding: 4px 8px; color: var(--pr-fg-muted); font-size: 12px; }
+
+.reader-tool-group button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 5px;
+  color: var(--pr-fg);
+  text-align: left;
+}
+
+.reader-tool-group button:not([aria-disabled='true']):hover { background: var(--pr-hover); }
+.reader-tool-group button[aria-disabled='true'] { color: var(--pr-fg-muted); }
+.reader-tool-group button:is([aria-current], [aria-pressed='true']) { font-weight: 600; }
+.reader-tool-check { margin-left: auto; color: var(--pr-accent); }
+
+.reader-stage,
+.reader-source {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.reader-stage[data-panel] { grid-template-columns: minmax(0, var(--reader-split)) 8px minmax(0, var(--reader-rest)); }
+.reader-stage[data-translation] > .reader-source { grid-template-columns: minmax(0, var(--reader-pdf-split)) 8px minmax(0, var(--reader-translation-rest)); }
+.reader-source, .reader-pdf { grid-area: 1 / 1; }
+.reader-source[aria-hidden='true'] { visibility: hidden; }
+.reader-stage[data-full-panel] > .reader-panels { grid-area: 1 / 1 / -1 / -1; z-index: 1; }
+.reader-translation, .reader-panels { grid-area: 1 / 3; min-width: 0; min-height: 0; }
+
+.reader-separator {
+  position: relative;
+  grid-area: 1 / 2;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.reader-separator::before {
+  position: absolute;
+  inset: 0 50%;
+  width: 1px;
+  background: var(--pr-line-strong);
+  content: '';
+}
+
+.reader-separator:is(:hover, :focus-visible, :active)::before { background: var(--pr-accent); }
+.reader-panels { display: flex; flex-direction: column; background: var(--pr-surface); }
+.reader-panels[hidden] { display: none; }
+.reader-panel-header { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 16px; border-bottom: 1px solid var(--pr-line); }
+.reader-panel-header h2 { flex: 1; font-size: 14px; font-weight: 600; text-wrap: balance; }
+.reader-panel-content { position: relative; flex: 1; min-height: 0; }
+.reader-panel-content > div { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; }
+.reader-blocked { margin: 0; padding: 16px; color: var(--pr-fg-muted); text-wrap: pretty; }
+
+.reader-pdf-toolbar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--pr-line);
+  background: var(--pr-surface);
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-pdf-toolbar > :is(form, div) { display: flex; align-items: center; gap: 2px; }
+.reader-pdf-toolbar .reader-button { min-height: 32px; }
+.reader-pdf-toolbar .reader-button[aria-pressed='true'] { background: var(--pr-hover); color: var(--pr-fg); }
+.reader-page-total { margin-right: 2px; white-space: nowrap; color: var(--pr-fg-muted); }
+.reader-empty, .reader-dropzone { display: grid; justify-items: center; align-content: center; }
+.reader-dropzone { height: calc(100% - 24px); margin: 12px; padding: 12px; overflow: auto; align-content: safe center; border: 1px dashed var(--pr-line-strong); border-radius: 8px; }
+.reader-dropzone[data-over] { border-color: var(--pr-accent); background: var(--pr-accent-soft); }
+.reader-empty { gap: 8px; text-align: center; }
+.reader-empty > svg { color: var(--pr-fg-muted); }
+.reader-empty h2 { font-size: 16px; font-weight: 600; text-wrap: balance; }
+.reader-empty p { margin-bottom: 4px; color: var(--pr-fg-muted); text-wrap: pretty; }
+
+@media (max-width: 66rem) {
+  .reader-stage[data-panel][data-translation] {
+    grid-template: minmax(0, 3fr) minmax(0, 2fr) / minmax(0, 1fr);
+  }
+  .reader-stage[data-panel][data-translation] > .reader-panels { grid-area: 2 / 1; border-top: 1px solid var(--pr-line-strong); }
+  .reader-stage[data-panel][data-translation] > .reader-separator { display: none; }
+  .reader-stage[data-panel][data-translation][data-full-panel] > .reader-panels { grid-area: 1 / 1 / -1 / -1; }
+}
+
+@media (max-width: 48rem) {
+  .reader-stage[data-panel] { grid-template: minmax(0, 3fr) minmax(0, 2fr) / minmax(0, 1fr); }
+  .reader-stage[data-panel] > .reader-panels { grid-area: 2 / 1; border-top: 1px solid var(--pr-line-strong); }
+  .reader-stage[data-panel] > .reader-separator { display: none; }
+  .reader-stage[data-panel][data-full-panel] > .reader-panels { grid-area: 1 / 1 / -1 / -1; }
+}
+
+@media (max-width: 38rem) {
+  .reader-header { grid-template: 'back actions' 'identity identity' / minmax(0, 1fr) auto; gap: 4px 8px; padding: 4px 8px 8px; }
+  .reader-identity { padding-inline: 8px; }
+  .reader-stage[data-translation] > .reader-source { grid-template: minmax(0, 3fr) minmax(0, 2fr) / minmax(0, 1fr); }
+  .reader-source > .reader-translation { grid-area: 2 / 1; border-top: 1px solid var(--pr-line-strong); }
+  .reader-source > .reader-separator { display: none; }
+}
+
+@media (pointer: coarse) {
+  .reader-tools-list button, .reader-button, .reader-pdf-toolbar .reader-button { min-height: 44px; }
+  .reader-icon-button { min-width: 44px; }
+}
+
+.reader-pdf-toolbar .reader-page-number { appearance: textfield; width: 3.75rem; text-align: center; }
+.reader-pdf-toolbar .reader-page-number::-webkit-inner-spin-button { appearance: none; }
+.reader-button[aria-disabled='true'] { opacity: .5; }
+.reader-button[aria-disabled='true']:hover { background: transparent; color: var(--pr-fg-muted); }
+.reader-pdf .PdfHighlighter:focus-visible { outline-offset: -2px; }
+
+.reader-note-color { display: grid; place-items: center; width: 26px; height: 28px; border-radius: 5px; }
+.reader-note-color::before { content: ''; width: 12px; height: 12px; border-radius: 50%; background: var(--reader-highlight-color); box-shadow: 0 0 0 1px var(--pr-line-strong); }
+.reader-note-color[aria-pressed='true']::before { outline: 1px solid var(--pr-fg); outline-offset: 2px; }
+.reader-note-color:hover { background: var(--pr-hover); }
+
+@media (pointer: coarse) {
+  .reader-note-color { width: 44px; height: 44px; }
+}
+
+.reader-field select.pr-input { width: 8.5rem; max-width: 100%; }
+.reader-field .reader-button { font-size: 12px; }

@@ -153,7 +153,7 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
   );
 }
 
-export function TranslationPane() {
+export function TranslationPane({ visible }: { visible: boolean }) {
   const { paper, blocks, setBlocks, reloadBlocks, reloadPaper } = usePaper();
   const { currentPage, numPages, scrollToBlock } = useViewer();
   const { hover, setHover, clearHover } = useSyncHover();
@@ -188,7 +188,9 @@ export function TranslationPane() {
     const map = new Map<number, BlockDto[]>();
     for (const b of blocks ?? []) {
       if (!b.translatable) continue;
-      map.set(b.page, [...(map.get(b.page) ?? []), b]);
+      const list = map.get(b.page);
+      if (list) list.push(b);
+      else map.set(b.page, [b]);
     }
     return [...map.entries()].sort(([a], [b]) => a - b);
   }, [blocks]);
@@ -213,14 +215,12 @@ export function TranslationPane() {
     return () => container.removeEventListener('wheel', onWheel);
   }, []);
 
-  // 스크롤 연동: follow the PDF's current page unless the user is scrolling the pane.
+  // Follow the active PDF page without moving a hidden pane or interrupting local scrolling.
+  const activePage = visible && sync ? pages.findLast(([page]) => page <= currentPage)?.[0] : undefined;
   useEffect(() => {
-    if (!sync || Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
-    const target = [...pages].reverse().find(([p]) => p <= currentPage)?.[0];
-    if (target === undefined) return;
-    // scroll-margin keeps the page header clear of the sticky toolbar.
-    scrollRef.current?.querySelector(`[data-page="${target}"]`)?.scrollIntoView({ block: 'start' });
-  }, [currentPage, sync]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (activePage === undefined || Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
+    scrollRef.current?.querySelector(`[data-page="${activePage}"]`)?.scrollIntoView({ block: 'start' });
+  }, [activePage]);
 
   /** Entering a sentence takes the hover; leaving clears it only if this pane set it. */
   const onHover = useCallback(
@@ -267,9 +267,9 @@ export function TranslationPane() {
 
   return (
     <div ref={scrollRef} className="h-full overflow-y-auto pb-10">
-      <TermPicker scrollRef={scrollRef} paperId={paper.id} pageOf={pageOf} />
+      {visible && <TermPicker scrollRef={scrollRef} paperId={paper.id} pageOf={pageOf} />}
       <div className="sticky top-0 z-10 border-b border-line bg-surface/85 px-4 py-2 backdrop-blur-md">
-        <div className="flex flex-nowrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {!job.running &&
             (done === 0 ? (
               <button className={`${primaryBtnCls} shrink-0`} onClick={() => void start(false)}>

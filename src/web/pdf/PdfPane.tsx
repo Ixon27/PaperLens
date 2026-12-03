@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { PdfHighlighter, PdfLoader, type Highlight, type PdfHighlighterUtils, type PdfScaleValue } from 'react-pdf-highlighter-extended';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { Minus, Plus } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Minus, Plus, Scan } from 'lucide-react';
 import type { PDFViewer } from 'pdfjs-dist/types/web/pdf_viewer';
 import { PAREN_CITATION_FIELDS, resolveField } from '../../shared/fields';
-import { chipCls, iconBtnCls } from '../components/Dialog';
 import { usePaper } from '../state/paper';
 import { useSyncHover } from '../state/syncHover';
 import { useViewer } from '../state/viewer';
@@ -176,7 +175,7 @@ export function PdfPane() {
   const paneRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState<PdfScaleValue>('page-width');
   const [areaMode, setAreaMode] = useState(false);
-  const [pageInput, setPageInput] = useState('');
+  const [pageInput, setPageInput] = useState<string | null>(null);
   const areaModeRef = useRef(areaMode);
   areaModeRef.current = areaMode;
   const registeredViewer = useRef<unknown>(null);
@@ -196,7 +195,7 @@ export function PdfPane() {
     const box = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - box.left;
     const y = e.clientY - box.top;
-    const left = Math.max(8, Math.min(x - 16, box.width - 428));
+    const left = Math.max(8, x - 16);
     // Lower half of the pane: open upward so the popover stays visible.
     const pos: PopoverPos = y > box.height * 0.55 ? { left, bottom: box.height - y + 12 } : { left, top: y + 14 };
     setCite({ hit, pos });
@@ -211,6 +210,9 @@ export function PdfPane() {
       const v = utils.getViewer();
       if (!v || registeredViewer.current === v) return;
       registeredViewer.current = v;
+      v.container.tabIndex = 0;
+      v.container.setAttribute('role', 'region');
+      v.container.setAttribute('aria-label', 'PDF 본문');
       v.eventBus.on('pagechanging', (e: { pageNumber: number }) => setCurrentPage(e.pageNumber));
       v.eventBus.on('pagesinit', () => setNumPages(v.pagesCount));
       // Inside the scroll container: scrolls with the pages, and page offsets share its origin.
@@ -255,7 +257,7 @@ export function PdfPane() {
     const pane = paneRef.current;
     if (!pane) return;
     const onWheel = (event: WheelEvent) => {
-      if ((!event.ctrlKey && !event.metaKey) || event.deltaY === 0) return;
+      if ((!event.ctrlKey && !event.metaKey) || event.deltaY === 0 || !(event.target instanceof Element && event.target.closest('.PdfHighlighter'))) return;
       event.preventDefault();
       event.stopPropagation();
       const delta = event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? pane.clientHeight : 1);
@@ -270,41 +272,55 @@ export function PdfPane() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-10 shrink-0 items-center gap-1.5 overflow-hidden border-b border-line bg-surface px-2 text-[12px] whitespace-nowrap [&>*]:shrink-0">
-        <button className={iconBtnCls} onClick={() => zoom(-0.1)} title="축소" aria-label="축소">
-          <Minus size={14} />
-        </button>
-        <span className="w-10 text-center font-mono tabular-nums text-fg-muted">
-          {typeof scale === 'number' ? `${Math.round(scale * 100)}%` : '맞춤'}
-        </span>
-        <button className={iconBtnCls} onClick={() => zoom(0.1)} title="확대" aria-label="확대">
-          <Plus size={14} />
-        </button>
-        <button className={chipCls(scale === 'page-width')} onClick={() => setScale('page-width')} aria-pressed={scale === 'page-width'}>
-          폭 맞춤
-        </button>
-        <div className="mx-2 flex items-center gap-1">
+      <div className="reader-pdf-toolbar">
+        <form
+          aria-label="쪽 이동"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (pageInput === null) return;
+            jumpToPage(Number(pageInput));
+            setPageInput(null);
+          }}
+        >
+          <button type="button" className="reader-button reader-icon-button" aria-label="이전 쪽" title="이전 쪽" aria-disabled={!numPages || currentPage <= 1} onClick={() => {
+            if (numPages && currentPage > 1) jumpToPage(currentPage - 1);
+          }}>
+            <ChevronLeft size={16} aria-hidden="true" />
+          </button>
           <input
-            className="pr-input w-11 px-1 text-center font-mono tabular-nums"
-            value={pageInput}
-            placeholder={String(currentPage)}
-            onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && pageInput) {
-                jumpToPage(parseInt(pageInput, 10));
-                setPageInput('');
-              }
-            }}
-            aria-label="쪽 번호"
+            className="pr-input reader-page-number"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={numPages || undefined}
+            step={1}
+            required
+            disabled={!numPages}
+            value={pageInput ?? currentPage}
+            onChange={(event) => setPageInput(event.target.value)}
+            onBlur={() => setPageInput(null)}
+            aria-label="이동할 쪽"
+            aria-describedby="reader-page-total"
           />
-          <span className="font-mono tabular-nums text-fg-muted" data-testid="page-indicator">
-            {currentPage} / {numPages || paper.pageCount || '?'}
+          <span id="reader-page-total" className="reader-page-total" data-testid="page-indicator">
+            <span aria-hidden="true">/ </span><span className="sr-only">전체 쪽 수: </span>{numPages || paper.pageCount || '–'}
           </span>
+          <button type="button" className="reader-button reader-icon-button" aria-label="다음 쪽" title="다음 쪽" aria-disabled={!numPages || currentPage >= numPages} onClick={() => {
+            if (numPages && currentPage < numPages) jumpToPage(currentPage + 1);
+          }}>
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+        </form>
+        <div role="group" aria-label="PDF 확대">
+          <button className="reader-button reader-icon-button" onClick={() => zoom(-0.1)} title="축소" aria-label="축소"><Minus size={15} aria-hidden="true" /></button>
+          <button className="reader-button" onClick={() => setScale('page-width')} aria-pressed={scale === 'page-width'} title="폭 맞춤">
+            {typeof scale === 'number' ? <>{Math.round(scale * 100)}%<span className="sr-only"> · 폭 맞춤</span></> : '폭 맞춤'}
+          </button>
+          <button className="reader-button reader-icon-button" onClick={() => zoom(0.1)} title="확대" aria-label="확대"><Plus size={15} aria-hidden="true" /></button>
         </div>
-        <button className={chipCls(areaMode)} onClick={() => setAreaMode((m) => !m)} aria-pressed={areaMode}>
-          영역 선택
+        <button className="reader-button" onClick={() => setAreaMode((mode) => !mode)} aria-pressed={areaMode} title={`영역 선택 (${ALT_KEY} + 드래그)`}>
+          <Scan size={15} aria-hidden="true" />영역 선택
         </button>
-        <span className="ml-auto min-w-0 !shrink truncate text-fg-dim">{ALT_KEY} 드래그로 영역 선택</span>
       </div>
       <div ref={paneRef} className="pdf-pane relative min-h-0 flex-1" onClickCapture={onPaneClick}>
         <SyncHoverBridge paneRef={paneRef} enabled={showTranslation} />

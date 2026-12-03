@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, session, shell, utilityProcess } from 'electron';
-import type { IpcMainInvokeEvent, MenuItemConstructorOptions, UtilityProcess } from 'electron';
+import type { BrowserWindowConstructorOptions, IpcMainInvokeEvent, MenuItemConstructorOptions, UtilityProcess } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -7,8 +7,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultDataDir, resolveStoragePaths } from '../shared/storage';
-import { IPC, parseBridgeRequest } from './protocol';
+import { IPC, LIBRARY_GLASS_PRELOAD_FLAG, parseBridgeRequest } from './protocol';
 import type { BackendMessage, BridgeRequest, BridgeResult, DesktopInfo, SecretName } from './protocol';
+import { attachLibraryGlass, loadLibraryGlass } from './libraryGlass';
+import type { LibraryGlassAddon, LibraryGlassWindow } from './libraryGlass';
 
 const isMac = process.platform === 'darwin';
 // The data folder keeps its original `paper-reader` name, so a renamed app opens the same library.
@@ -37,6 +39,8 @@ const token = randomBytes(32).toString('hex');
 const storage = resolveStoragePaths({ userData });
 const info: DesktopInfo = { version: app.getVersion(), dataDir: storage.dbDir, filesDir: storage.files, logDir };
 let window: BrowserWindow | null = null;
+let libraryGlassAddon: LibraryGlassAddon | null = null;
+let libraryGlassWindow: LibraryGlassWindow | null = null;
 let backend: UtilityProcess | null = null;
 let backendOrigin = '';
 let quitting = false;
@@ -208,7 +212,7 @@ async function showWindow() {
     window.focus();
     return;
   }
-  const browser = new BrowserWindow({
+  const options: BrowserWindowConstructorOptions = {
     title: 'PaperLens', width: 1440, height: 960, minWidth: 960, minHeight: 640,
     backgroundColor: themeBackground(), show: false,
     // macOS: the app's header is the title bar. Windows keeps its native frame and window buttons.
@@ -219,9 +223,24 @@ async function showWindow() {
       contextIsolation: true, sandbox: true, nodeIntegration: false,
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false,
     },
-  });
+  };
+  let browser = new BrowserWindow(libraryGlassAddon ? {
+    ...options, transparent: true, backgroundColor: '#00000000',
+    webPreferences: { ...options.webPreferences, additionalArguments: [LIBRARY_GLASS_PRELOAD_FLAG] },
+  } : options);
+  const glass = libraryGlassAddon && attachLibraryGlass(browser, libraryGlassAddon);
+  if (libraryGlassAddon && !glass) {
+    // A transparent compositor is never shown without an opaque native backing.
+    browser.destroy();
+    browser = new BrowserWindow(options);
+  }
   window = browser;
-  browser.once('closed', () => { if (window === browser) window = null; });
+  libraryGlassWindow = glass;
+  browser.once('closed', () => {
+    if (window !== browser) return;
+    window = null;
+    libraryGlassWindow = null;
+  });
   browser.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' }; });
   browser.webContents.on('will-navigate', (event, url) => {
     if (!isAppUrl(url)) { event.preventDefault(); openExternal(url); }
@@ -229,8 +248,12 @@ async function showWindow() {
   browser.webContents.on('will-redirect', (event, url) => {
     if (!isAppUrl(url)) event.preventDefault();
   });
+  browser.webContents.on('did-start-navigation', details => {
+    if (details.isMainFrame && (!details.isSameDocument || new URL(details.url).pathname !== '/')) glass?.clear();
+  });
   browser.webContents.on('will-attach-webview', event => event.preventDefault());
   browser.webContents.on('render-process-gone', (_event, details) => {
+    if (!browser.isDestroyed()) glass?.clear();
     if (!quitting) void fail(new Error(`앱 화면이 종료되었습니다 (${details.reason}).`));
   });
   browser.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
@@ -338,6 +361,10 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.themeSource = readThemeSource();
     if (startupError) throw startupError;
     log(`PaperLens ${app.getVersion()} (${process.arch}) 시작`);
+    libraryGlassAddon = loadLibraryGlass(join(
+      app.isPackaged ? process.resourcesPath : dirname(fileURLToPath(import.meta.url)),
+      'library-glass.node',
+    ), log);
     installMenu();
     ipcMain.handle(IPC.getInfo, event => { checkSender(event); return info; });
     ipcMain.handle(IPC.chooseDirectory, async event => {
@@ -359,8 +386,19 @@ if (!app.requestSingleInstanceLock()) {
       nativeTheme.themeSource = value;
       writeFileSync(themeFile, JSON.stringify({ theme: value }), { mode: 0o600 });
     });
+    ipcMain.handle(IPC.libraryGlassFrames, (event, frames: unknown) => {
+      const owner = checkSender(event);
+      if (!libraryGlassWindow) return false;
+      if (new URL(owner.webContents.mainFrame.url).pathname !== '/') {
+        libraryGlassWindow.clear();
+        return false;
+      }
+      return libraryGlassWindow.update(frames);
+    });
     nativeTheme.on('updated', () => {
-      if (window && !window.isDestroyed()) window.setBackgroundColor(themeBackground());
+      if (!window || window.isDestroyed()) return;
+      if (libraryGlassWindow) libraryGlassWindow.refreshAppearance();
+      else window.setBackgroundColor(themeBackground());
     });
     await startBackend();
     const appSession = session.fromPartition('paper-reader');

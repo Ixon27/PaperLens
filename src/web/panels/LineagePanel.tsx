@@ -153,7 +153,7 @@ function LineageInner() {
     <div className="shrink-0 border-b border-line px-3 py-2">
       <AiUsageNotice profile="heavy" detail="인용 데이터 조회와 별도로, 계보 설명 생성에 AI를 사용합니다." />
       {lineage && <div className="flex flex-wrap items-center gap-2">
-        <button className={smallBtnCls} aria-pressed={big} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>크게 보기</button>
+        <button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button>
         <button ref={button} className={smallBtnCls} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{expanded ? '닫기 (Esc)' : '전체 화면'}</button>
         <button className={smallBtnCls} disabled={job.running} onClick={() => void generate()}>다시 만들기</button>
         <span className="rounded-md bg-sunken px-2 py-1 text-[11px] text-fg-muted">{lineage.source === 'openalex' ? 'OpenAlex' : '추출한 참고문헌'}</span>

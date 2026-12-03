@@ -126,7 +126,7 @@ export function FiguresPanel() {
 
   const big = pdfMode === 'full-panel';
   return <div className="h-full overflow-y-auto p-4">
-    <div className="mb-3 flex items-center gap-2"><h2 className="flex-1 font-semibold text-fg">그림·표 {markers.length}개</h2><button className={smallBtnCls} aria-pressed={big} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>크게 보기</button></div>
+    <div className="mb-3 flex flex-wrap items-center gap-2"><h3 className="flex-1 font-medium text-fg">그림·표 {markers.length}개</h3><button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button></div>
     <p className="mb-4 text-[13px] text-fg-muted">그림마다 AI가 맞는 위젯을 골라 만지며 볼 수 있게 바꿉니다. 그림에서 읽은 값은 근사값으로 표시합니다.</p>
     <AiUsageNotice profile="heavy" requests={1} detail="그림 하나를 새로 만들 때의 기본 요청 수입니다." />
     {loadError ? <div role="alert" className="text-sm text-danger">{loadError} <button className={smallBtnCls} onClick={() => void load()}>다시 불러오기</button></div>

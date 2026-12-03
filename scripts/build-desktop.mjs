@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildAppIcon } from './build-app-icon.mjs';
+import { buildLibraryGlass } from './build-library-glass.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Each installer is built on its own OS and CPU: the canvas addon is a per-platform binary.
@@ -33,6 +34,7 @@ await Promise.all([
   build({ ...esm, entryPoints: ['src/desktop/backend.ts'], outfile: join(output, 'backend.mjs') }),
   build({ ...common, format: 'cjs', external: ['electron'], entryPoints: ['src/desktop/preload.ts'], outfile: join(output, 'preload.cjs') }),
 ]);
+if (process.platform === 'darwin') buildLibraryGlass(join(output, 'library-glass.node'));
 await buildAppIcon();
 
 // electron-builder always includes production dependencies. A separate, minimal

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link, Route, Switch, useLocation } from 'wouter';
-import { BookOpen, ChevronRight, Moon, PanelLeft, Search, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Link, Route, Switch, useLocation, useSearch } from 'wouter';
+import { Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { api } from './api';
 import type { Settings, UpdateStatus } from './types';
 import { AiPicker } from './components/AiPicker';
@@ -9,26 +9,22 @@ import { OnboardingDialog } from './components/OnboardingDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { isMac, SETTINGS_SHORTCUT } from './labels';
 import { toggleTheme, useResolvedTheme } from './state/theme';
+import { useLibraryGlass } from './state/libraryGlass';
 import { ToastProvider } from './components/Toast';
-import { Library } from './pages/Library';
+import { Library, type LibraryView } from './pages/Library';
 import { Workspace } from './pages/Workspace';
 
 function ThemeToggle() {
   const dark = useResolvedTheme() === 'dark';
   const label = dark ? '밝은 화면으로 전환' : '어두운 화면으로 전환';
   return (
-    <button className={iconBtnCls} aria-label={label} title={label} onClick={toggleTheme}>
-      {dark ? <Sun size={16} /> : <Moon size={16} />}
+    <button className={`${iconBtnCls} paper-header-icon`} aria-label={label} title={label} onClick={toggleTheme}>
+      {dark ? <Sun size={16} aria-hidden /> : <Moon size={16} aria-hidden />}
     </button>
   );
 }
 
-function Header({ sidebarOpen, onToggleSidebar }: { sidebarOpen: boolean; onToggleSidebar(): void }) {
-  const [location, navigate] = useLocation();
-  const focusSearch = () => {
-    if (location !== '/') navigate('/');
-    requestAnimationFrame(() => document.getElementById('library-search')?.focus());
-  };
+function useSettingsDialog() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => window.paperReaderDesktop?.onOpenSettings(() => setSettingsOpen(true)), []);
   // The macOS app menu owns ⌘,; the Windows window has no menu bar, so the page handles Ctrl+,.
@@ -43,49 +39,26 @@ function Header({ sidebarOpen, onToggleSidebar }: { sidebarOpen: boolean; onTogg
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  return [settingsOpen, setSettingsOpen] as const;
+}
+
+function WorkspaceHeader({ onOpenSettings, settingsOpen }: { onOpenSettings(): void; settingsOpen: boolean }) {
   return (
-    <header className="paper-chrome ghost-titlebar app-drag">
-      <div className={`paper-sidebar-top ghost-titlebar-side ${window.paperReaderDesktop && isMac ? 'has-traffic-lights' : ''}`}>
-        <button
-          className={iconBtnCls}
-          aria-label="라이브러리 사이드바"
-          aria-expanded={sidebarOpen}
-          onClick={onToggleSidebar}
-          title="사이드바 표시 전환"
-        >
-          <PanelLeft size={16} />
-        </button>
+    <header className="paper-chrome app-drag">
+      <div className={`paper-main-header ${window.paperReaderDesktop && isMac ? 'has-traffic-lights' : ''}`}>
+        <span className="paper-wordmark">PaperLens</span>
         <div className="flex-1" />
-        <button className={iconBtnCls} aria-label="논문 검색" title="논문 검색" onClick={focusSearch}>
-          <Search size={16} />
-        </button>
-      </div>
-      <div className="paper-main-header ghost-titlebar-main">
-        <Link href="/" className="paper-breadcrumb">
-          <BookOpen size={15} />
-          <span>라이브러리</span>
-        </Link>
-        {location.startsWith('/paper/') && (
-          <>
-            <ChevronRight size={13} className="text-fg-dim" />
-            <span className="paper-current-page">논문 작업 공간</span>
-          </>
-        )}
-        <div className="flex-1" />
-        <div className="paper-header-ai">
-          <AiPicker />
-        </div>
+        {!settingsOpen && <AiPicker />}
         <ThemeToggle />
         <button
-          className={iconBtnCls}
+          className={`${iconBtnCls} paper-header-icon`}
           aria-label="설정"
           title={window.paperReaderDesktop ? `설정 (${SETTINGS_SHORTCUT})` : '설정'}
-          onClick={() => setSettingsOpen(true)}
+          onClick={onOpenSettings}
         >
-          <SettingsIcon size={16} />
+          <SettingsIcon size={16} aria-hidden />
         </button>
       </div>
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
     </header>
   );
 }
@@ -109,7 +82,7 @@ function UpdateNotice() {
     void api('/api/settings', { method: 'PUT', json: { dismissedUpdate: update.latest } }).catch(() => {});
   };
   return (
-    <div role="status" className="flex items-center gap-3 border-b border-accent/30 bg-accent-soft px-4 py-1.5 text-[13px] text-fg">
+    <div role="status" className="flex items-center gap-3 border-t border-accent/30 bg-surface px-4 py-1.5 text-[13px] text-fg">
       <span className="min-w-0 flex-1 truncate">
         새 버전 <b>PaperLens {update.latest}</b>이 나왔습니다. 지금은 {update.current}입니다.
       </span>
@@ -124,8 +97,25 @@ function UpdateNotice() {
 }
 
 export function App() {
+  const [location] = useLocation();
+  const search = useSearch();
+  const isLibrary = location === '/';
+  useLibraryGlass(isLibrary);
+  const [settingsOpen, setSettingsOpen] = useSettingsDialog();
+  const openSettings = useCallback(() => setSettingsOpen(true), [setSettingsOpen]);
+  const libraryHref = useRef('/');
+  const libraryView = useRef<LibraryView>({ q: '', filter: 'all', reading: 'all' });
+  const previousLocation = useRef(location);
+  const mainRef = useRef<HTMLElement>(null);
   const [setupOpen, setSetupOpen] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia('(max-width: 700px)').matches);
+  useLayoutEffect(() => {
+    if (isLibrary) libraryHref.current = search ? `/?${search}` : '/';
+    if (location !== previousLocation.current) {
+      previousLocation.current = location;
+      mainRef.current?.focus({ preventScroll: true });
+    }
+  }, [isLibrary, location, search]);
   const [setupError, setSetupError] = useState<string | null>(null);
   const loadSetup = useCallback(async () => {
     if (!window.paperReaderDesktop) return;
@@ -142,8 +132,29 @@ export function App() {
   }, [loadSetup]);
   return (
     <ToastProvider>
-      <div className={`paper-app ghost-shell flex h-full flex-col ${sidebarOpen ? '' : 'sidebar-hidden'}`}>
-        <Header sidebarOpen={sidebarOpen} onToggleSidebar={() => setSidebarOpen((open) => !open)} />
+      <div className="paper-app flex h-full flex-col">
+        <a
+          href="#paper-main"
+          className="paper-skip"
+          onClick={(event) => { event.preventDefault(); mainRef.current?.focus(); }}
+        >
+          본문으로 건너뛰기
+        </a>
+        {!isLibrary && <WorkspaceHeader onOpenSettings={openSettings} settingsOpen={settingsOpen} />}
+        <main className="min-h-0 flex-1" id="paper-main" ref={mainRef} tabIndex={-1}>
+          <Switch>
+            <Route path="/">
+              <Library sidebarOpen={sidebarOpen} viewState={libraryView} onOpenSettings={openSettings} onToggleSidebar={() => setSidebarOpen((open) => !open)} />
+            </Route>
+            <Route path="/paper/:id">{(params) => <Workspace key={params.id} id={params.id} libraryHref={libraryHref.current} />}</Route>
+            <Route>
+              <div className="p-8">
+                <h1 className="text-lg font-medium">페이지를 찾을 수 없습니다</h1>
+                <Link href={libraryHref.current} className="mt-3 inline-block text-accent underline">라이브러리로 돌아가기</Link>
+              </div>
+            </Route>
+          </Switch>
+        </main>
         <UpdateNotice />
         {setupError && (
           <div role="alert" className="border-b border-danger/30 bg-danger-soft px-4 py-2 text-[13px] text-danger">
@@ -153,18 +164,8 @@ export function App() {
             </button>
           </div>
         )}
-        <main className="min-h-0 flex-1">
-          <Switch>
-            <Route path="/">
-              <Library sidebarOpen={sidebarOpen} />
-            </Route>
-            <Route path="/paper/:id">{(params) => <Workspace key={params.id} id={params.id} />}</Route>
-            <Route>
-              <div className="p-8 text-fg-muted">없는 페이지입니다.</div>
-            </Route>
-          </Switch>
-        </main>
       </div>
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {setupOpen && <OnboardingDialog onDone={() => setSetupOpen(false)} />}
     </ToastProvider>
   );

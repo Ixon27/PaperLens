@@ -1,34 +1,33 @@
 /*
- * Form controls and data tables, after ghostex.dev's field/button recipe.
+ * Shared fields, segmented choices and data tables.
  * Imported into the components layer, so any utility (w-24, min-h-40, font-mono) overrides these.
  */
 .pr-input {
   width: 100%;
   min-height: 30px;
   border: 1px solid var(--pr-line-strong);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--pr-field);
   padding: 4px 10px;
   font-size: 13px;
   line-height: 20px;
   color: var(--pr-fg);
-  outline: none;
   transition:
     border-color 150ms ease-out,
-    box-shadow 150ms ease-out,
     background-color 150ms ease-out;
 }
 .pr-input::placeholder {
   color: var(--pr-fg-dim);
 }
 .pr-input:hover:not(:disabled, :focus, :focus-within) {
-  border-color: color-mix(in srgb, var(--pr-fg) 24%, transparent);
+  border-color: var(--pr-fg-muted);
 }
 .pr-input:focus,
 .pr-input:focus-within {
-  border-color: color-mix(in srgb, var(--pr-accent) 62%, transparent);
-  background: var(--pr-field-focus);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pr-accent) 13%, transparent);
+  border-color: var(--pr-focus);
+  background-color: var(--pr-field-focus);
+  outline: 2px solid var(--pr-focus);
+  outline-offset: 1px;
 }
 .pr-input:disabled {
   opacity: 0.5;
@@ -58,31 +57,29 @@ input[type='number'].pr-input {
   grid-auto-columns: 1fr;
   flex: none;
   padding: 2px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--pr-fg) 5%, transparent);
-  box-shadow: inset 0 0 0 1px var(--pr-line);
+  border: 1px solid var(--pr-line);
+  border-radius: 7px;
+  background: var(--pr-sunken);
 }
 .pr-seg button {
-  height: 24px;
+  min-height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
   color: var(--pr-fg-muted);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   transition:
     color 150ms ease-out,
-    background-color 150ms ease-out,
-    box-shadow 150ms ease-out;
+    background-color 150ms ease-out;
 }
 .pr-seg button:hover {
   color: var(--pr-fg);
 }
 .pr-seg button[aria-pressed='true'] {
   background: var(--pr-field-focus);
-  box-shadow:
-    0 1px 2px #1828601f,
-    0 3px 8px -3px #1828602e;
+  border-color: var(--pr-line-strong);
   color: var(--pr-fg);
 }
 

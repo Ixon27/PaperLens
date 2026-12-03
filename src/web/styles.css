@@ -2,8 +2,8 @@
 @import './controls.css' layer(components);
 
 /* Semantic experiment/reading status colors, separate from the reference materials. */
-:root {color-scheme:light;--pr-success:#2d8f64;--pr-success-soft:#2d8f641a;--pr-warning:#a97a14;--pr-warning-soft:#a97a141a;--pr-danger:#be5966;--pr-danger-soft:#be59661a;--pr-effort:#a8812f;--pr-effort-max:#ed682c;--pr-scrim:#0c101c29;}
-:root[data-theme='dark'] {color-scheme:dark;--pr-success:#8fd3a8;--pr-success-soft:#8fd3a81a;--pr-warning:#e0a21a;--pr-warning-soft:#e0a21a1a;--pr-danger:#ec9ca0;--pr-danger-soft:#ec9ca01a;--pr-effort:#d8c090;--pr-effort-max:#ff843f;--pr-scrim:#0c101c60;}
+:root {color-scheme:light;--pr-success:#1f6f4d;--pr-success-soft:#1f6f4d1a;--pr-warning:#805a15;--pr-warning-soft:#805a151a;--pr-danger:#a83e52;--pr-danger-fg:#fff;--pr-danger-soft:#a83e521a;--pr-effort:#a8812f;--pr-effort-max:#ed682c;--pr-scrim:#0c101c29;}
+:root[data-theme='dark'] {color-scheme:dark;--pr-success:#8fd3a8;--pr-success-soft:#8fd3a81a;--pr-warning:#e0a21a;--pr-warning-soft:#e0a21a1a;--pr-danger:#ec9ca0;--pr-danger-fg:#27111a;--pr-danger-soft:#ec9ca01a;--pr-effort:#d8c090;--pr-effort-max:#ff843f;--pr-scrim:#0c101c60;}
 
 @theme inline {
   --color-canvas: var(--pr-canvas);
@@ -342,15 +342,6 @@ html[data-desktop='darwin'] .figure-fullscreen {
     transform: translateY(6px);
   }
 }
-.pr-panel-enter {
-  animation: pr-panel-in 300ms var(--ease-drawer) backwards;
-}
-@keyframes pr-panel-in {
-  from {
-    opacity: 0;
-    transform: translateX(16px);
-  }
-}
 .pr-fade-in {
   animation: pr-fade 200ms ease-out backwards;
 }
@@ -435,8 +426,16 @@ html[data-desktop='darwin'] .figure-fullscreen {
   .pr-tip,
   .pr-dialog,
   .pr-toast,
-  .pr-row-new,
-  .pr-panel-enter {
+  .pr-row-new {
     transform: none !important;
   }
+}
+
+/* Inside the modal, let model choices scroll with the other settings. */
+.settings-models .paper-ai-panel {
+  position: static;
+  width: 100%;
+  max-height: none;
+  margin-top: .5rem;
+  box-shadow: none;
 }

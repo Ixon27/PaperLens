@@ -9,6 +9,7 @@ import { PathRow, SettingsRow, SettingsSection, VaultPicker } from './SettingsRo
 import { ProviderConnections } from './ProviderConnections';
 import { useToast } from './Toast';
 import { SyncSettings } from './SyncSettings';
+import { AiPicker } from './AiPicker';
 
 const THEMES: { id: ThemePref; label: string; Icon: typeof Sun }[] = [
   { id: 'system', label: '시스템', Icon: Monitor },
@@ -19,23 +20,26 @@ const THEMES: { id: ThemePref; label: string; Icon: typeof Sun }[] = [
 function ThemeSwitch() {
   const pref = useThemePref();
   return (
-    <div role="radiogroup" aria-label="화면 모드" className="inline-flex rounded-lg bg-sunken p-0.5">
+    <fieldset className="inline-flex flex-wrap gap-1 rounded-lg bg-sunken p-1" aria-label="화면 모드">
       {THEMES.map(({ id, label, Icon }) => (
-        <button
-          key={id}
-          type="button"
-          role="radio"
-          aria-checked={pref === id}
-          onClick={() => setThemePref(id)}
-          className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[12.5px] ${
-            pref === id ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg'
-          }`}
-        >
-          <Icon size={13} aria-hidden />
-          {label}
-        </button>
+        <label key={id} className="cursor-pointer">
+          <input
+            type="radio"
+            name="paperlens-theme"
+            value={id}
+            checked={pref === id}
+            onChange={() => setThemePref(id)}
+            className="peer sr-only"
+          />
+          <span className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-[12.5px] peer-focus-visible:outline-2 peer-focus-visible:outline-focus ${
+            pref === id ? 'bg-surface font-medium text-fg' : 'text-fg-muted hover:text-fg'
+          }`}>
+            <Icon size={13} aria-hidden />
+            {label}
+          </span>
+        </label>
       ))}
-    </div>
+    </fieldset>
   );
 }
 
@@ -84,9 +88,10 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
       title="설정"
       width={600}
       onClose={onClose}
+      dismissible={!saving && !choosing}
       footer={(close) => (
         <>
-          <button className={btnCls} onClick={close}>
+          <button className={btnCls} disabled={saving || choosing} onClick={close}>
             취소
           </button>
           <button className={primaryBtnCls} disabled={!s || saving || choosing} onClick={() => void save()}>
@@ -108,13 +113,14 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
       ) : (
         <>
           <SettingsSection title="화면">
-            <SettingsRow label="화면 모드" description={`시스템은 ${OS_NAME} 설정을 따릅니다. 어둡게는 Tern 스타일의 어두운 화면입니다.`}>
+            <SettingsRow label="화면 모드" description={`시스템은 ${OS_NAME} 화면 설정을 따릅니다.`}>
               <ThemeSwitch />
             </SettingsRow>
           </SettingsSection>
           <ProviderConnections desktop={system.desktop} />
           <SyncSettings />
-          <SettingsSection title="AI 맞춤" note="AI 모델과 작업 수준은 오른쪽 위 모델 버튼에서 바꿉니다.">
+          <SettingsSection title="AI 맞춤">
+            <div className="settings-models px-4 py-3"><AiPicker /></div>
             <SettingsRow
               label="나에 대해"
               labelFor="settings-reader"

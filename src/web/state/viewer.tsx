@@ -33,7 +33,7 @@ export interface ViewerState {
   /** Translation pane right of the PDF. */
   showTranslation: boolean;
   setShowTranslation(on: boolean): void;
-  /** Right sidebar (the tab panels); the icon rail stays visible. */
+  /** Whether the active reader tool is visible. */
   sidebarOpen: boolean;
   setSidebarOpen(on: boolean): void;
   /** Open 요약·토론 and bring its 키워드 사전 into view. */
@@ -101,8 +101,8 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
   const [pendingAsk, setPendingAsk] = useState<PendingAsk | null>(null);
   const [figureFocus, setFigureFocus] = useState<ViewerState['figureFocus']>(null);
   const [pdfMode, setPdfMode] = useState<PdfMode>('split');
-  const [showTranslation, setShowTranslation] = useStoredFlag('pr.showTranslation', true);
-  const [sidebarOpen, setSidebarOpen] = useStoredFlag('pr.sidebarOpen', true);
+  const [showTranslation, setShowTranslation] = useStoredFlag('pr.showTranslation', false);
+  const [sidebarOpen, setSidebarOpen] = useStoredFlag('pr.sidebarOpen', false);
   const [keywordsFocus, setKeywordsFocus] = useState(0);
   const [termsVersion, setTermsVersion] = useState(0);
   const bumpTerms = useCallback(() => setTermsVersion((v) => v + 1), []);
@@ -137,7 +137,10 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const scrollToBlock = useCallback((b: BlockDto) => {
-    utilsRef.current?.scrollToHighlight(blockHighlight(b));
+    const utils = utilsRef.current;
+    if (!utils?.getViewer()?.getPageView(b.page - 1)?.viewport) return;
+    if (pdfModeRef.current === 'full-panel') setPdfMode('split');
+    utils.scrollToHighlight(blockHighlight(b));
   }, []);
 
   const revealSource = useCallback((block: BlockDto, start: number, end: number) => {

@@ -324,8 +324,13 @@ export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: strin
   return (
     <div
       ref={ref}
-      className="pr-tip absolute z-50 max-h-[60%] w-max min-w-[260px] max-w-[420px] overflow-y-auto rounded-xl border border-line bg-raised p-2 shadow-pop"
-      style={pos}
+      className="pr-tip absolute z-50 overflow-y-auto rounded-xl border border-line bg-raised p-2 shadow-pop"
+      style={{
+        ...pos,
+        width: 'min(420px, calc(100% - 16px))',
+        left: `min(${pos.left}px, max(8px, calc(100% - 428px)))`,
+        maxHeight: `min(60%, calc(100% - ${(pos.top ?? pos.bottom ?? 0) + 8}px))`,
+      }}
       onClick={(e) => e.stopPropagation()}
     >
       {state.kind === 'loading' && <div className="p-2 text-[12.5px] text-fg-muted">불러오는 중…</div>}

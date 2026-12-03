@@ -1,112 +1,48 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../api';
 import { THIS_COMPUTER } from '../labels';
-import type { Settings, SystemInfo } from '../types';
-import { btnCls, Dialog, primaryBtnCls } from './Dialog';
-import { PathRow, SettingsRow, SettingsSection, VaultPicker } from './SettingsRows';
-import { ProviderConnections } from './ProviderConnections';
+import { Dialog, primaryBtnCls } from './Dialog';
 import { useToast } from './Toast';
 
-interface Setup {
-  settings: Settings;
-  system: SystemInfo;
-}
-
-
 export function OnboardingDialog({ onDone }: { onDone(): void }) {
-  const [setup, setSetup] = useState<Setup | null>(null);
-  const [vaultPath, setVaultPath] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [choosing, setChoosing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState('');
   const toast = useToast();
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [settings, system] = await Promise.all([
-        api<Settings>('/api/settings'),
-        api<SystemInfo>('/api/system'),
-      ]);
-      setSetup({ settings, system });
-      if (!setup) setVaultPath(settings.vaultPath);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '초기 설정을 불러오지 못했습니다');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void load();
-  }, []);
-
+  const acknowledge = () => api('/api/settings', { method: 'PUT', json: { onboardingDone: true } });
   const finish = async () => {
-    if (!setup) return;
     setSaving(true);
-    setError(null);
+    setError('');
     try {
-      await api<Settings>('/api/settings', {
-        method: 'PUT',
-        json: { vaultPath: vaultPath?.trim() || null, onboardingDone: true },
-      });
-      toast('준비가 끝났습니다');
+      await acknowledge();
       onDone();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '초기 설정을 저장하지 못했습니다');
-    } finally {
+    } catch (failure) {
+      setError((failure as Error).message);
       setSaving(false);
     }
   };
-
-  const busy = loading || saving || choosing;
+  const dismiss = () => {
+    onDone();
+    if (!error) void acknowledge().catch(() => toast('시작 안내를 확인했다는 기록을 저장하지 못했습니다', { tone: 'error' }));
+  };
 
   return (
     <Dialog
       title="PaperLens 시작하기"
-      width={560}
-      dismissible={!saving && !choosing}
-      onClose={onDone}
-      footer={(close) => (
-        <>
-          <button className={btnCls} disabled={saving || choosing} onClick={close}>
-            나중에
-          </button>
-          <button className={primaryBtnCls} disabled={!setup || busy} onClick={() => void finish()}>
-            {saving ? '저장 중…' : '시작하기'}
-          </button>
-        </>
-      )}
+      dismissible={!saving}
+      onClose={dismiss}
+      footer={
+        <button className={primaryBtnCls} data-dialog-autofocus disabled={saving} onClick={() => void finish()}>
+          {saving ? '저장 중…' : '라이브러리 열기'}
+        </button>
+      }
     >
-      <p className="mb-5 text-[13.5px] leading-relaxed text-fg">
-        논문과 메모는 {THIS_COMPUTER}에만 저장됩니다. AI 기능을 쓸 때만 해당 논문 내용이 선택한 AI 서비스로 전송됩니다.
-      </p>
-      {loading && !setup && <p className="mb-3 text-[13px] text-fg-muted">확인하는 중…</p>}
-      {error && (
-        <div role="alert" className="mb-3 text-[13px] text-danger">
-          <p>{error}</p>
-          {!setup && (
-            <button className={`${btnCls} mt-2`} disabled={busy} onClick={() => void load()}>
-              다시 불러오기
-            </button>
-          )}
-        </div>
-      )}
-      {setup && (
-        <>
-          <ProviderConnections desktop={setup.system.desktop} />
-          <SettingsSection title="Obsidian (선택)">
-            <SettingsRow label="볼트 폴더" description="노트는 볼트의 04_References/Papers 폴더에 저장됩니다.">
-              <VaultPicker value={vaultPath} home={setup.system.home} disabled={saving} onBusyChange={setChoosing} onChange={setVaultPath} />
-            </SettingsRow>
-          </SettingsSection>
-          <SettingsSection title="저장 위치">
-            <PathRow label="논문 데이터" path={setup.system.dataDir} home={setup.system.home} target="data" />
-          </SettingsSection>
-        </>
-      )}
+      <div className="space-y-3 leading-relaxed text-fg">
+        <p>논문과 메모는 기본적으로 {THIS_COMPUTER}에 저장됩니다. 기기 간 동기화를 켜면 연결한 기기에도 저장됩니다.</p>
+        <p>AI 기능을 사용할 때는 작업에 필요한 논문 내용이 선택한 AI 서비스로 전송됩니다. AI 연결 없이도 논문을 가져오고 읽을 수 있습니다.</p>
+        <p className="text-fg-muted">AI 서비스, Obsidian, 저장 위치는 설정에서 확인할 수 있습니다.</p>
+        {error && <p role="alert" className="text-danger">시작 안내를 확인했다는 기록을 저장하지 못했습니다. {error}</p>}
+      </div>
     </Dialog>
   );
 }

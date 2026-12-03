@@ -29,6 +29,9 @@ mac:
   identity: '-'
   hardenedRuntime: false
   notarize: false
+  extraResources:
+    - from: build-desktop/library-glass.node
+      to: library-glass.node
   target:
     - dmg
     - zip
