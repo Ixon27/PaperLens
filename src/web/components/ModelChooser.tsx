@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check } from 'lucide-react';
 import type { EngineId, ModelCatalog, ModelChoice } from '../../shared/models';
@@ -16,7 +16,10 @@ export function choicesFor(engine: EngineId, catalog: ModelCatalog | null, curre
     list.push({ ...cliDefault, value: '', label: 'CLI 기본 모델', description: 'Codex가 정한 기본 모델', efforts: cliDefault?.efforts ?? [] });
   }
   list.push(...listed);
-  if (!list.some((m) => m.value === current)) list.push({ value: current, label: current, description: '저장된 모델 · 현재 CLI 목록에 없음 · 직접 다시 선택하세요', efforts: [] });
+  if (!list.some((m) => m.value === current)) {
+    const unavailable = !catalog || catalog[engine].error;
+    list.push({ value: current, label: current, description: unavailable ? '저장된 모델 · 목록 확인 불가' : '저장된 모델 · 현재 목록에 없음', efforts: [] });
+  }
   return list;
 }
 
@@ -191,6 +194,7 @@ export function EffortControl({ label, value, levels, onChange, disabled = false
 
 /** Claude | Codex segmented control; an engine whose CLI is missing is disabled. */
 export function EngineTabs({ value, engines, onChange }: { value: EngineId; engines: Record<EngineId, boolean>; onChange(e: EngineId): void }) {
+  const group = useId();
   return (
     <div role="radiogroup" aria-label="AI 엔진" className="relative grid grid-cols-2 gap-1 rounded-xl bg-sunken p-1">
       <span
@@ -199,23 +203,31 @@ export function EngineTabs({ value, engines, onChange }: { value: EngineId; engi
         style={{ transform: value === 'codex' ? 'translateX(calc(100% + 4px))' : 'translateX(0)' }}
       />
       {ENGINES.map((e) => (
-        <button
-          key={e}
-          role="radio"
-          aria-checked={value === e}
-          disabled={!engines[e]}
-          title={engines[e] ? undefined : '설치되어 있지 않습니다'}
-          className={`relative h-8 rounded-lg text-[13px] font-medium transition-colors duration-150 disabled:opacity-40 ${
-            value === e ? 'text-fg' : 'text-fg-muted hover:text-fg'
-          }`}
-          onClick={() => {
-            if (e !== value) onChange(e);
-          }}
-        >
-          {engineLabel(e)}
-        </button>
+        <label key={e} className="relative">
+          <input type="radio" name={group} checked={value === e} disabled={!engines[e] && value !== e}
+            onChange={() => onChange(e)} className="peer sr-only" />
+          <span className="grid min-h-8 cursor-pointer place-items-center rounded-lg text-[13px] text-fg-muted hover:text-fg peer-checked:font-medium peer-checked:text-fg peer-focus-visible:outline-2 peer-focus-visible:outline-focus peer-disabled:cursor-default peer-disabled:opacity-50">
+            {engineLabel(e)}
+          </span>
+        </label>
       ))}
     </div>
+  );
+}
+
+export function CliDetails({ engine, cli, children }: { engine: EngineId; cli?: ModelCatalog[EngineId]['cli']; children?: ReactNode }) {
+  return (
+    <details className="mt-1 rounded-md px-2 text-xs text-fg-muted">
+      <summary className="min-h-8 cursor-pointer rounded-md py-1.5 focus-visible:outline-2 focus-visible:outline-focus">상세/고급</summary>
+      <div className="space-y-1.5 pb-2">
+        {cli && <div>
+          <p>{engineLabel(engine)} CLI {cli.version ?? '버전 확인 불가'} · {cli.source === 'path' ? 'PATH 우선' : cli.source === 'install-dir' ? '설치 디렉터리' : cli.source === 'fallback' ? 'GUI 실행 경로' : '경로 없음'}</p>
+          {cli.path && <p className="break-all select-text">{cli.path}</p>}
+          {cliUpdateAvailable(cli.version, cli.latest) && <p>CLI {cli.latest} 업데이트가 있습니다. 터미널에서 <code className="select-text">{engine} update</code> 실행 후 모델 목록을 새로고침하세요.</p>}
+        </div>}
+        {children}
+      </div>
+    </details>
   );
 }
 
@@ -228,6 +240,7 @@ export function ModelList({
   error,
   model,
   onModel,
+  showDetails = true,
 }: {
   label: string;
   engine: EngineId;
@@ -236,42 +249,39 @@ export function ModelList({
   error: string | null;
   model: string;
   onModel(m: ModelChoice): void;
+  showDetails?: boolean;
 }) {
+  const group = useId();
   const choices = choicesFor(engine, catalog, model);
   const diagnostics = catalog?.[engine].cli;
   return (
     <div className="px-1 pt-1 pb-3">
-      {error && <p className="mb-1.5 px-1 text-[12px] text-warning">{error}</p>}
-      {diagnostics && <p className="mb-1.5 px-1 text-[11px] text-fg-dim">
-        CLI {diagnostics.version ?? '버전 확인 불가'} · {diagnostics.source === 'path' ? 'PATH 우선' : diagnostics.source === 'install-dir' ? '설치 디렉터리' : diagnostics.source === 'fallback' ? 'GUI 실행 경로' : '경로 없음'}
-        {diagnostics.path && <span className="block break-all select-text">{diagnostics.path}</span>}
-      </p>}
-      {diagnostics && cliUpdateAvailable(diagnostics.version, diagnostics.latest) && <p role="status" className="mb-1.5 px-1 text-[12px] text-warning">
-        {engineLabel(engine)} CLI {diagnostics.latest} 업데이트가 있습니다. 최신 모델은 업데이트해야 목록에 보일 수 있습니다. 터미널에서 <code className="select-text">{engine} update</code> 실행 후 새로고침하세요.
-      </p>}
+      {error && <p role="alert" className="mb-1.5 break-words px-1 text-xs text-danger">{error}</p>}
       <div role="radiogroup" aria-label={`${label} 모델`} className="max-h-[240px] overflow-y-auto rounded-lg border border-line bg-surface p-1">
         {loading
           ? [0, 1, 2].map((i) => <div key={i} className="m-0.5 h-9 animate-pulse rounded-md bg-sunken" />)
           : choices.map((m) => {
               const on = m.value === model;
               return (
-                <button
-                  key={m.value || '(cli-default)'}
-                  role="radio"
-                  aria-checked={on}
-                  disabled={!!m.value && !catalog?.[engine].models.some((listed) => listed.value === m.value)}
-                  className="flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors duration-150 hover:bg-hover disabled:opacity-60"
-                  onClick={() => onModel(m)}
-                >
-                  {on ? <Check size={14} className="mt-0.5 shrink-0 text-accent" /> : <span className="w-[14px] shrink-0" />}
-                  <span className="min-w-0 flex-1">
-                    <span className={`block text-[13px] text-fg ${on ? 'font-medium' : ''}`}>{m.label}</span>
-                    {m.description && <span className="line-clamp-1 text-[11.5px] text-fg-muted">{m.description}</span>}
+                <label key={m.value} className="relative block">
+                  <input type="radio" name={group} aria-label={m.label} checked={on}
+                    disabled={!!m.value && !catalog?.[engine].models.some((listed) => listed.value === m.value)}
+                    className="peer sr-only"
+                    onChange={() => onModel(m)}
+                    onClick={() => { if (on) onModel(m); }}
+                  />
+                  <span className="flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left hover:bg-hover peer-checked:bg-accent-soft peer-focus-visible:outline-2 peer-focus-visible:outline-focus peer-disabled:cursor-default peer-disabled:opacity-60">
+                    {on ? <Check size={14} aria-hidden className="mt-0.5 shrink-0 text-accent" /> : <span className="w-[14px] shrink-0" />}
+                    <span className="min-w-0 flex-1">
+                      <span className={`block break-words text-[13px] text-fg ${on ? 'font-medium' : ''}`}>{m.label}</span>
+                      {m.description && <span className="block break-words text-xs text-fg-muted">{m.description}</span>}
+                    </span>
                   </span>
-                </button>
+                </label>
               );
             })}
       </div>
+      {showDetails && diagnostics && <CliDetails engine={engine} cli={diagnostics} />}
     </div>
   );
 }

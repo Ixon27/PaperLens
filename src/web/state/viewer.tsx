@@ -1,11 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type ReactNode } from 'react';
 import type { Highlight, PdfHighlighterUtils } from 'react-pdf-highlighter-extended';
 import { rangesFor, showSource } from '../pdf/syncHighlight';
 import type { AskInput, BlockDto } from '../types';
+import type { BackgroundResultNotice, ReaderResultTool } from './backgroundNotices';
 import { discussionRequests, initialDiscussion, type DiscussionAction, type DiscussionRequests } from './discussionRequests';
 
 export type TabId = 'overview' | 'analysis' | 'figures' | 'mindmap' | 'lineage' | 'citations' | 'highlights' | 'quiz' | 'presentation';
 export type PdfMode = 'split' | 'full-panel';
+export type ReaderPane = 'document' | 'translation' | 'panel';
 
 export interface ViewerState {
   utilsRef: MutableRefObject<PdfHighlighterUtils | null>;
@@ -22,9 +24,16 @@ export interface ViewerState {
   requestAsk(input: AskInput): void;
   discussion: DiscussionRequests;
   dispatchDiscussion: Dispatch<DiscussionAction>;
-  figureFocus: { anchor: string; autoStart: boolean; nonce: number } | null;
-  openFigure(anchor: string, autoStart: boolean): void;
+  figureFocus: { anchor: string; autoStart: boolean; nonce: number; jobId?: string } | null;
+  openFigure(anchor: string, autoStart: boolean, jobId?: string): void;
   takeFigureFocus(nonce: number): void;
+  resultFocus: { tool: ReaderResultTool; nonce: number; status: BackgroundResultNotice['status'] } | null;
+  requestResultFocus(tool: ReaderResultTool, status: BackgroundResultNotice['status']): void;
+  takeResultFocus(nonce: number): void;
+  compact: boolean;
+  primaryPane: ReaderPane;
+  readDocument(): void;
+  documentButtonRef: MutableRefObject<HTMLButtonElement | null>;
   tab: TabId;
   setTab(t: TabId): void;
   pdfMode: PdfMode;
@@ -32,9 +41,11 @@ export interface ViewerState {
   /** Translation pane right of the PDF. */
   showTranslation: boolean;
   setShowTranslation(on: boolean): void;
-  /** Whether the active reader tool is visible. */
+  /** Whether a reader tool is open in the wide layout. */
   sidebarOpen: boolean;
   setSidebarOpen(on: boolean): void;
+  /** Whether that tool occupies reading space at the current window width. */
+  panelVisible: boolean;
   /** Open 요약·토론 and bring its 키워드 사전 into view. */
   showKeywords(): void;
   /** Bumped by showKeywords. */
@@ -94,24 +105,46 @@ function useStoredFlag(key: string, fallback: boolean, entryOverride?: boolean):
   return [value, set];
 }
 
+const COMPACT_READER = '(max-width: 48rem)';
+const isCompactReader = () => window.matchMedia(COMPACT_READER).matches;
+function subscribeCompactReader(onChange: () => void) {
+  const media = window.matchMedia(COMPACT_READER);
+  media.addEventListener('change', onChange);
+  return () => media.removeEventListener('change', onChange);
+}
+
 export function ViewerProvider({ children }: { children: ReactNode }) {
   const [entry] = useState(() => new URLSearchParams(window.location.search).get('view'));
+  const compact = useSyncExternalStore(subscribeCompactReader, isCompactReader);
+  const [primaryPane, setPrimaryPane] = useState<ReaderPane>(() => entry === 'analysis' ? 'panel' : 'document');
+  const documentButtonRef = useRef<HTMLButtonElement | null>(null);
   const utilsRef = useRef<PdfHighlighterUtils | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [numPages, setNumPages] = useState(0);
   const [discussion, dispatchDiscussion] = useReducer(discussionRequests, initialDiscussion);
   const askNonce = useRef(0);
   const [figureFocus, setFigureFocus] = useState<ViewerState['figureFocus']>(null);
+  const [resultFocus, setResultFocus] = useState<ViewerState['resultFocus']>(null);
+  const resultNonce = useRef(0);
   const [pdfMode, setPdfMode] = useState<PdfMode>('split');
-  const [showTranslation, setShowTranslation] = useStoredFlag('pr.showTranslation', false, entry === 'read' ? false : undefined);
-  const [sidebarOpen, setSidebarOpen] = useStoredFlag('pr.sidebarOpen', false, entry === 'analysis' ? true : entry === 'read' ? false : undefined);
+  const [showTranslation, storeShowTranslation] = useStoredFlag('pr.showTranslation', false, entry === 'read' ? false : undefined);
+  const [sidebarOpen, storeSidebarOpen] = useStoredFlag('pr.sidebarOpen', false, entry === 'analysis' ? true : entry === 'read' ? false : undefined);
+  const panelVisible = sidebarOpen && (!compact || primaryPane === 'panel');
+  const setShowTranslation = useCallback((on: boolean) => {
+    storeShowTranslation(on);
+    setPrimaryPane(on ? 'translation' : (pane) => pane === 'translation' ? 'document' : pane);
+  }, [storeShowTranslation]);
+  const setSidebarOpen = useCallback((on: boolean) => {
+    storeSidebarOpen(on);
+    setPrimaryPane(on ? 'panel' : (pane) => pane === 'panel' ? 'document' : pane);
+  }, [storeSidebarOpen]);
   const [keywordsFocus, setKeywordsFocus] = useState(0);
   const [termsVersion, setTermsVersion] = useState(0);
   const bumpTerms = useCallback(() => setTermsVersion((v) => v + 1), []);
   const [tab, setTabState] = useState<TabId>(() => entry === 'analysis' ? 'analysis' : storedTab());
   const tabRef = useRef(tab);
-  const pdfModeRef = useRef(pdfMode);
-  pdfModeRef.current = pdfMode;
+  const paneRef = useRef({ compact, primaryPane, pdfMode });
+  paneRef.current = { compact, primaryPane, pdfMode };
   const sourceCleanup = useRef<(() => void) | null>(null);
   const sourceTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => {
@@ -129,23 +162,30 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     setTabState(t);
   }, []);
 
-  const jumpToPage = useCallback((n: number) => {
-    const go = () => {
-      const viewer = utilsRef.current?.getViewer();
-      if (viewer && n >= 1 && n <= viewer.pagesCount) viewer.currentPageNumber = n;
-    };
-    if (pdfModeRef.current === 'full-panel') setPdfMode('split');
-    go();
+  const readDocument = useCallback(() => {
+    const pane = paneRef.current;
+    if (pane.compact && pane.primaryPane !== 'document') documentButtonRef.current?.focus({ preventScroll: true });
+    setPrimaryPane('document');
+    if (!pane.compact && pane.pdfMode === 'full-panel') setPdfMode('split');
   }, []);
+
+  const jumpToPage = useCallback((n: number) => {
+    readDocument();
+    const viewer = utilsRef.current?.getViewer();
+    if (viewer && n >= 1 && n <= viewer.pagesCount) viewer.currentPageNumber = n;
+  }, [readDocument]);
 
   const scrollToBlock = useCallback((b: BlockDto) => {
+    readDocument();
     const utils = utilsRef.current;
     if (!utils?.getViewer()?.getPageView(b.page - 1)?.viewport) return;
-    if (pdfModeRef.current === 'full-panel') setPdfMode('split');
     utils.scrollToHighlight(blockHighlight(b));
-  }, []);
+  }, [readDocument]);
 
   const revealSource = useCallback((block: BlockDto, start: number, end: number) => {
+    const pane = paneRef.current;
+    const wasHidden = pane.compact ? pane.primaryPane !== 'document' : pane.pdfMode === 'full-panel';
+    readDocument();
     sourceCleanup.current?.();
     clearTimeout(sourceTimer.current);
     showSource([]);
@@ -206,12 +246,11 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       else viewer.currentPageNumber = page;
       if (paint()) cleanup();
     };
-    if (pdfModeRef.current === 'full-panel') {
-      setPdfMode('split');
+    if (wasHidden) {
       const frame = requestAnimationFrame(go);
       sourceCleanup.current = () => cancelAnimationFrame(frame);
     } else go();
-  }, [scrollToBlock]);
+  }, [readDocument, scrollToBlock]);
 
   const requestAsk = useCallback(
     (input: AskInput) => {
@@ -228,13 +267,20 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     setKeywordsFocus((n) => n + 1);
   }, [setTab, setSidebarOpen]);
 
-  const openFigure = useCallback((anchor: string, autoStart: boolean) => {
-    setFigureFocus({ anchor, autoStart, nonce: Date.now() + Math.random() });
+  const openFigure = useCallback((anchor: string, autoStart: boolean, jobId?: string) => {
+    setFigureFocus({ anchor, autoStart, nonce: Date.now() + Math.random(), jobId });
     setTab('figures');
     setSidebarOpen(true);
   }, [setTab, setSidebarOpen]);
   const takeFigureFocus = useCallback((nonce: number) => {
     setFigureFocus((focus) => focus?.nonce === nonce ? null : focus);
+  }, []);
+
+  const requestResultFocus = useCallback((tool: ReaderResultTool, status: BackgroundResultNotice['status']) => {
+    setResultFocus({ tool, status, nonce: ++resultNonce.current });
+  }, []);
+  const takeResultFocus = useCallback((nonce: number) => {
+    setResultFocus((focus) => focus?.nonce === nonce ? null : focus);
   }, []);
 
   const value = useMemo<ViewerState>(
@@ -253,6 +299,13 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       figureFocus,
       openFigure,
       takeFigureFocus,
+      resultFocus,
+      requestResultFocus,
+      takeResultFocus,
+      compact,
+      primaryPane,
+      readDocument,
+      documentButtonRef,
       tab,
       setTab,
       pdfMode,
@@ -261,6 +314,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       setShowTranslation,
       sidebarOpen,
       setSidebarOpen,
+      panelVisible,
       showKeywords,
       keywordsFocus,
       termsVersion,
@@ -277,6 +331,12 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       figureFocus,
       openFigure,
       takeFigureFocus,
+      resultFocus,
+      requestResultFocus,
+      takeResultFocus,
+      compact,
+      primaryPane,
+      readDocument,
       tab,
       setTab,
       pdfMode,
@@ -284,6 +344,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       setShowTranslation,
       sidebarOpen,
       setSidebarOpen,
+      panelVisible,
       showKeywords,
       keywordsFocus,
       termsVersion,

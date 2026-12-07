@@ -6,7 +6,7 @@ import { setThemePref, useThemePref, type ThemePref } from '../state/theme';
 import type { Settings, SystemInfo } from '../types';
 import { btnCls, Dialog, inputCls, primaryBtnCls, solidDangerBtnCls } from './Dialog';
 import { PathRow, SettingsGroup, SettingsRow, SettingsSection, VaultPicker } from './SettingsRows';
-import { ProviderConnections } from './ProviderConnections';
+import { ProviderConnections, type ProviderFocus } from './ProviderConnections';
 import { useToast } from './Toast';
 import { SyncSettings } from './SyncSettings';
 import { AiPicker } from './AiPicker';
@@ -49,7 +49,7 @@ function draftValues({ readerContext, vaultPath, contactEmail, updateCheck }: Dr
   return { readerContext, vaultPath: vaultPath?.trim() || null, contactEmail: contactEmail.trim(), updateCheck };
 }
 
-export function SettingsDialog({ onClose }: { onClose(): void }) {
+export function SettingsDialog({ onClose, providerFocus }: { onClose(): void; providerFocus?: ProviderFocus }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [original, setOriginal] = useState<Draft | null>(null);
   const [system, setSystem] = useState<SystemInfo | null>(null);
@@ -66,11 +66,10 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
   const load = async () => {
     setError(null);
     try {
-      const [settings, info] = await Promise.all([api<Settings>('/api/settings'), api<SystemInfo>('/api/system')]);
+      const [settings] = await Promise.all([api<Settings>('/api/settings'), api<SystemInfo>('/api/system').then(setSystem)]);
       const values = draftValues(settings);
       setOriginal(values);
       setDraft(values);
-      setSystem(info);
     } catch (e) {
       setError(e instanceof Error ? e.message : '설정을 불러오지 못했습니다');
     }
@@ -164,22 +163,24 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
           </button>
         </div>
       )}
+      <SettingsGroup title="즉시 적용" note="화면 모드, AI 모델·계정, Google Drive는 변경 즉시 적용됩니다. 아래 변경 저장 버튼과는 별개입니다.">
+        <SettingsSection title="화면">
+          <SettingsRow label="화면 모드" description={`시스템은 ${OS_NAME} 화면 설정을 따릅니다.`}>
+            <ThemeSwitch />
+          </SettingsRow>
+        </SettingsSection>
+        <SettingsSection title="AI 모델">
+          <div className="settings-models px-4 py-3"><AiPicker /></div>
+        </SettingsSection>
+        <div className="mt-6">
+          <ProviderConnections desktop={system?.desktop ?? !!window.paperReaderDesktop} focus={providerFocus} />
+        </div>
+        {system && <SyncSettings />}
+      </SettingsGroup>
       {!draft || !system ? (
-        !error && <p className="text-[13px] text-fg-muted">불러오는 중…</p>
+        !error && <p role="status" className="mt-3 text-[13px] text-fg-muted">불러오는 중…</p>
       ) : (
         <>
-          <SettingsGroup title="즉시 적용" note="화면 모드, AI 모델·계정, Google Drive는 변경 즉시 적용됩니다. 아래 변경 저장 버튼과는 별개입니다.">
-            <SettingsSection title="화면">
-              <SettingsRow label="화면 모드" description={`시스템은 ${OS_NAME} 화면 설정을 따릅니다.`}>
-                <ThemeSwitch />
-              </SettingsRow>
-            </SettingsSection>
-            <SettingsSection title="AI 모델">
-              <div className="settings-models px-4 py-3"><AiPicker /></div>
-            </SettingsSection>
-            <ProviderConnections desktop={system.desktop} />
-            <SyncSettings />
-          </SettingsGroup>
           <SettingsGroup title="저장 후 적용" note="읽기 맞춤, Obsidian 볼트, 연락처 이메일, 새 버전 알림은 변경 저장을 눌러야 적용됩니다.">
             <SettingsSection title="읽기 맞춤">
               <SettingsRow

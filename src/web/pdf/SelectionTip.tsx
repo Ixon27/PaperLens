@@ -38,6 +38,7 @@ export function SelectionTip() {
   const askRef = useRef<HTMLInputElement>(null);
   const memoRef = useRef<HTMLTextAreaElement>(null);
   const scanHint = useId();
+  const sendsToAi = useId();
   const [saving, setSaving] = useState(false);
   const viewer = getViewer();
   const isArea = selection?.type === 'area';
@@ -220,7 +221,7 @@ export function SelectionTip() {
       ref={boxRef}
       className="pr-selection-tip pr-tip rounded-xl border border-line bg-raised p-1 shadow-pop"
       role={mode === 'menu' ? 'group' : 'dialog'}
-      aria-label={mode === 'menu' ? 'PDF 선택 작업' : mode === 'translate' ? '선택 번역' : mode === 'ask' ? '선택 부분 질문' : mode === 'memo' ? '선택 부분 메모' : '용어 설명'}
+      aria-label={mode === 'menu' ? 'PDF 선택 작업' : mode === 'translate' ? '선택 구절 번역' : mode === 'ask' ? '선택 부분 질문' : mode === 'memo' ? '선택 부분 메모' : '용어 설명'}
       tabIndex={-1}
       onPointerUp={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
@@ -231,17 +232,27 @@ export function SelectionTip() {
     >
       {mode === 'menu' && (
         <>
-          <div className="flex flex-wrap items-center gap-0.5">
-            {!isArea && <button className={btn} onClick={() => void translate()}>번역</button>}
-            <button className={btn} onClick={explain} disabled={scanBlocked} aria-describedby={scanBlocked ? scanHint : undefined}>
-              {isArea ? '영역 설명' : '설명'}
-            </button>
-            {!isArea && text.trim().length <= TERM_MAX && <button className={btn} onClick={() => edit('term')}>용어</button>}
-            {!isArea && <button className={btn} onClick={() => edit('ask')}>질문</button>}
-            {colorDots((c) => void saveHighlight(c))}
-            <button className={btn} onClick={() => edit('memo')}>메모</button>
+          <div className="pr-selection-actions" role="group" aria-label="표시·메모">
+            <p>표시·메모 <span>· AI 없이 저장</span></p>
+            <div className="pr-selection-actions__buttons">
+              {colorDots((c) => void saveHighlight(c))}
+              <button className={btn} onClick={() => edit('memo')}>메모</button>
+            </div>
           </div>
-          {scanBlocked && <p id={scanHint} className="px-2 py-1 text-[12px] text-fg-muted">텍스트 레이어가 없는 스캔본에서는 영역 설명을 사용할 수 없습니다. 하이라이트와 메모는 저장할 수 있습니다.</p>}
+          <div className="pr-selection-actions" role="group" aria-label="AI로 읽기">
+            <p>AI로 읽기</p>
+            <div className="pr-selection-actions__buttons">
+              {!isArea && <button className={btn} onClick={() => void translate()}>선택 구절 번역</button>}
+              <button className={btn} onClick={explain} disabled={scanBlocked} aria-describedby={scanBlocked ? scanHint : sendsToAi}>
+                {isArea ? 'AI로 영역 설명' : 'AI로 설명'}
+              </button>
+              {!isArea && text.trim().length <= TERM_MAX && <button className={btn} onClick={() => edit('term')}>용어</button>}
+              {!isArea && <button className={btn} onClick={() => edit('ask')}>질문</button>}
+            </div>
+            {scanBlocked
+              ? <p id={scanHint}>텍스트 레이어가 없는 스캔본에서는 영역 설명을 사용할 수 없습니다. 하이라이트와 메모는 저장할 수 있습니다.</p>
+              : <p id={sendsToAi}>설명을 누르면 선택한 {isArea ? '영역' : '구절'}을 바로 AI로 보냅니다.</p>}
+          </div>
         </>
       )}
 

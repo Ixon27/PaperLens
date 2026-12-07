@@ -62,7 +62,7 @@ function RelatedItem({ row }: { row: RelatedRow }) {
         ) : (
           row.title
         )}
-        {row.oa && <span className="ml-1.5 rounded bg-success-soft px-1 py-px align-middle text-[10px] font-semibold text-success">무료 PDF</span>}
+        {row.oa && <span className="ml-1.5 rounded bg-success-soft px-1.5 py-px align-middle text-xs font-medium text-success">무료 PDF</span>}
       </div>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11.5px] text-fg-muted">
         {[row.authors, row.year, row.venue, `인용 ${row.citedBy}`].filter((x) => x !== null && x !== '').join(' · ')}

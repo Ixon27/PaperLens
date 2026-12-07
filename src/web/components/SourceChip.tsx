@@ -44,7 +44,7 @@ export function SourceChip({ page, endPage, label, quote, onNavigate }: { page: 
       <button
         ref={buttonRef}
         type="button"
-        className="mx-0.5 inline-flex items-center rounded bg-accent-soft px-1.5 py-0 align-baseline text-[11.5px] font-medium text-accent ring-1 ring-accent/30 transition-colors duration-150 hover:bg-accent/20"
+        className="mx-0.5 inline-flex items-center rounded bg-accent-soft px-1.5 py-0 align-baseline text-xs font-medium text-accent ring-1 ring-accent/30 transition-colors duration-150 hover:bg-accent/20"
         title={`${page}쪽으로 이동`}
         aria-describedby={position ? tooltipId : undefined}
         onMouseEnter={show}

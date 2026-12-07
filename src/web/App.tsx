@@ -6,6 +6,7 @@ import type { Settings, UpdateStatus } from './types';
 import { AiPicker } from './components/AiPicker';
 import { iconBtnCls } from './components/Dialog';
 import { OnboardingDialog } from './components/OnboardingDialog';
+import type { ProviderFocus } from './components/ProviderConnections';
 import { SettingsDialog } from './components/SettingsDialog';
 import { isMac, SETTINGS_SHORTCUT } from './labels';
 import { toggleTheme, useResolvedTheme } from './state/theme';
@@ -26,6 +27,15 @@ function ThemeToggle() {
 
 function useSettingsDialog() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [providerFocus, setProviderFocus] = useState<ProviderFocus>();
+  useEffect(() => {
+    const openProvider = (event: Event) => {
+      setProviderFocus({ engine: (event as CustomEvent<ProviderFocus['engine']>).detail });
+      setSettingsOpen(true);
+    };
+    window.addEventListener('paperlens-open-provider-settings', openProvider);
+    return () => window.removeEventListener('paperlens-open-provider-settings', openProvider);
+  }, []);
   useEffect(() => window.paperReaderDesktop?.onOpenSettings(() => setSettingsOpen(true)), []);
   // The macOS app menu owns ⌘,; the Windows window has no menu bar, so the page handles Ctrl+,.
   useEffect(() => {
@@ -39,16 +49,20 @@ function useSettingsDialog() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  return [settingsOpen, setSettingsOpen] as const;
+  const closeSettings = () => {
+    setSettingsOpen(false);
+    setProviderFocus(undefined);
+  };
+  return { settingsOpen, setSettingsOpen, providerFocus, closeSettings };
 }
 
-function WorkspaceHeader({ onOpenSettings, settingsOpen }: { onOpenSettings(): void; settingsOpen: boolean }) {
+function WorkspaceHeader({ onOpenSettings }: { onOpenSettings(): void }) {
   return (
     <header className="paper-chrome app-drag">
       <div className={`paper-main-header ${window.paperReaderDesktop && isMac ? 'has-traffic-lights' : ''}`}>
         <span className="paper-wordmark">PaperLens</span>
         <div className="flex-1" />
-        {!settingsOpen && <AiPicker />}
+        <AiPicker />
         <ThemeToggle />
         <button
           className={`${iconBtnCls} paper-header-icon`}
@@ -100,7 +114,7 @@ export function App() {
   const [location] = useLocation();
   const search = useSearch();
   const isLibrary = location === '/';
-  const [settingsOpen, setSettingsOpen] = useSettingsDialog();
+  const { settingsOpen, setSettingsOpen, providerFocus, closeSettings } = useSettingsDialog();
   const openSettings = useCallback(() => setSettingsOpen(true), [setSettingsOpen]);
   const libraryHref = useRef('/');
   const libraryView = useRef<LibraryView>({ q: '', filter: 'all', reading: 'all' });
@@ -139,7 +153,7 @@ export function App() {
         >
           본문으로 건너뛰기
         </a>
-        {!isLibrary && <WorkspaceHeader onOpenSettings={openSettings} settingsOpen={settingsOpen} />}
+        {!isLibrary && <WorkspaceHeader onOpenSettings={openSettings} />}
         <main className="min-h-0 flex-1" id="paper-main" ref={mainRef} tabIndex={-1}>
           <Switch>
             <Route path="/">
@@ -164,7 +178,7 @@ export function App() {
           </div>
         )}
       </div>
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog providerFocus={providerFocus} onClose={closeSettings} />}
       {setupOpen && <OnboardingDialog onDone={() => setSetupOpen(false)} />}
     </ToastProvider>
   );

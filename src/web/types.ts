@@ -56,6 +56,8 @@ export interface PaperDto {
   createdAt: string;
   /** null until the paper is first opened. */
   lastOpenedAt: string | null;
+  /** Local PDF reading position, independent of reading status and last opened time. */
+  lastReadPage?: number;
   starred: boolean;
   readStatus: 'unread' | 'reading' | 'read';
   folderId: string | null;

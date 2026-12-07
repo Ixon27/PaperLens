@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, subscribeJob } from '../api';
 import type { JobDto, JobKind } from '../types';
+import { subscribeBackgroundJob, trackBackgroundJob } from './backgroundNotices';
 import { usePaper } from './paper';
 
 interface Snapshot extends JobDto {
@@ -48,12 +49,17 @@ export function useJob(
 
   const attach = useCallback(
     (jobId: string) => {
+      // Track the server start even when its POST response arrives just after leaving the paper.
+      if (kind !== 'figure' && kind !== 'comparison') {
+        trackBackgroundJob({ jobId, paperIds: [paper.id], target: { kind: 'tool', tool: kind }, active: true });
+      }
       const scope = scopeRef.current;
       if (!scope || scope.paperId !== paper.id || scope.kind !== kind) return;
       unsubRef.current?.();
       setText('');
       if (jobRef.current?.id !== jobId) setJob({ id: jobId, kind, status: 'queued', progress: 0, message: null, error: null });
-      unsubRef.current = subscribeJob(jobId, (event, data) => {
+      const subscribe = kind === 'figure' || kind === 'comparison' ? subscribeJob : subscribeBackgroundJob;
+      unsubRef.current = subscribe(jobId, (event, data) => {
         const cur = jobRef.current;
         if (event === 'snapshot') {
           const s = data as Snapshot;

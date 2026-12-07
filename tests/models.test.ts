@@ -1,7 +1,9 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { appendModels, parseCliVersion } from '../src/server/llm/models';
 import type { ModelChoice } from '../src/shared/models';
 import { catalogModel, cliUpdateAvailable, preferredEffort, resolveEffort } from '../src/shared/models';
+import { createModelPreferences, providerConnectionLabel, type ModelPatch } from '../src/web/state/models';
+import type { Settings } from '../src/web/types';
 
 it('keeps Claude effort levels only for models that support effort', () => {
   const models: ModelChoice[] = [];
@@ -83,4 +85,77 @@ it('flags a CLI update only when the published release is numerically newer', ()
   expect(cliUpdateAvailable('2.1.306', null)).toBe(false);
   expect(cliUpdateAvailable(null, '2.1.332')).toBe(false);
   expect(cliUpdateAvailable('2.1.306-beta.1', '2.1.332')).toBe(false);
+});
+
+const stored: Settings = {
+  engine: 'claude',
+  claude: { quickModel: 'saved-model', quickEffort: 'low', heavyModel: 'saved-deep', heavyEffort: 'high' },
+  codex: { quickModel: '', quickEffort: 'low', heavyModel: '', heavyEffort: 'high' },
+  readerContext: '', vaultPath: null, contactEmail: '', onboardingDone: true, updateCheck: false, dismissedUpdate: '',
+};
+
+it('recovers a failed quick profile across picker closes without rewriting a newer deep profile', async () => {
+  const attempted = { claude: { quickModel: 'new-quick', quickEffort: 'high' } };
+  const deep = { claude: { heavyModel: 'new-deep', heavyEffort: 'low' } };
+  const afterDeep = { ...stored, claude: { ...stored.claude, ...deep.claude } };
+  const afterRetry = { ...afterDeep, claude: { ...afterDeep.claude, ...attempted.claude } };
+  const read = vi.fn(async () => afterDeep).mockResolvedValueOnce(stored);
+  const write = vi.fn(async (_patch: ModelPatch) => afterRetry)
+    .mockRejectedValueOnce(new Error('Disk unavailable')).mockResolvedValueOnce(afterDeep);
+  const preferences = createModelPreferences(read, write, vi.fn());
+  await preferences.load();
+  const close = preferences.subscribe(vi.fn());
+  const saving = preferences.change('claude:quick', attempted);
+  expect(preferences.getSnapshot().settings?.claude.quickModel).toBe('new-quick');
+  close();
+  await saving;
+  await preferences.change('claude:heavy', deep);
+
+  await preferences.load();
+  expect(preferences.getSnapshot().settings?.claude).toEqual(afterDeep.claude);
+  expect(preferences.getSnapshot().failures.get('claude:quick')?.message).toBe('Disk unavailable');
+
+  await Promise.all([preferences.retry('claude:quick'), preferences.retry('claude:quick')]);
+  expect(write.mock.calls).toEqual([[attempted], [deep], [attempted]]);
+  expect(preferences.getSnapshot().settings?.claude).toEqual(afterRetry.claude);
+  expect(preferences.getSnapshot().failures.has('claude:quick')).toBe(false);
+});
+
+it('does not offer a failed deep-profile save after a newer selection in the same profile', async () => {
+  const older = { claude: { heavyModel: 'older' } };
+  const newer = { claude: { heavyModel: 'newer' } };
+  const write = vi.fn(async (_patch: ModelPatch) => ({ ...stored, claude: { ...stored.claude, ...newer.claude } }))
+    .mockRejectedValueOnce(new Error('First write failed'));
+  const preferences = createModelPreferences(async () => stored, write, vi.fn());
+  await preferences.load();
+  void preferences.change('claude:heavy', older);
+  await preferences.change('claude:heavy', newer);
+  await preferences.retry('claude:heavy');
+  expect(write.mock.calls).toEqual([[older], [newer]]);
+  expect(preferences.getSnapshot().settings?.claude.heavyModel).toBe('newer');
+  expect(preferences.getSnapshot().failures.has('claude:heavy')).toBe(false);
+});
+
+it('waits for the refreshed engine before replaying a failed provider selection', async () => {
+  const newer: Settings = { ...stored, engine: 'codex' };
+  const read = vi.fn(async () => newer).mockResolvedValueOnce(stored);
+  const write = vi.fn(async (_patch: ModelPatch) => stored).mockRejectedValueOnce(new Error('Save failed'));
+  const preferences = createModelPreferences(read, write, vi.fn());
+  await preferences.load();
+  await preferences.change('engine', { engine: 'codex' });
+  const reopening = preferences.load();
+  const retrying = preferences.retry('engine');
+  await Promise.all([reopening, retrying]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(preferences.getSnapshot().settings?.engine).toBe('codex');
+  expect(preferences.getSnapshot().failures.has('engine')).toBe(false);
+});
+
+it('distinguishes an installed CLI and stale or unknown status from an authenticated account', () => {
+  const status = { installed: true, canInstall: true, operation: null };
+  const base = { error: null, actionErrors: {}, busy: false, loading: false };
+  expect(providerConnectionLabel({ ...base, status: { ...status, auth: 'disconnected' } })).toBe('CLI 설치됨 · 로그인 필요');
+  expect(providerConnectionLabel({ ...base, status: { ...status, auth: 'unknown' } })).toBe('CLI 설치됨 · 로그인 확인 불가');
+  expect(providerConnectionLabel({ ...base, status: { ...status, auth: 'connected' } })).toBe('CLI 설치됨 · 로그인 확인됨');
+  expect(providerConnectionLabel({ ...base, status: { ...status, auth: 'connected' }, error: 'Offline' })).toBe('연결 상태 확인 실패');
 });

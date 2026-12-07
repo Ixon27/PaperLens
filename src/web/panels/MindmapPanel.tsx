@@ -165,18 +165,20 @@ export function MindmapPanel() {
 
 function MindmapInner() {
   const { paper, reloadPaper } = usePaper();
-  const { tab, pdfMode, setPdfMode, jumpToPage } = useViewer();
+  const { tab, pdfMode, setPdfMode, jumpToPage, compact } = useViewer();
   const toast = useToast();
   const { fitView, getNodes } = useReactFlow<MindFlowNode, Edge>();
   const [nodes, setNodes, onNodesChange] = useNodesState<MindFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [starting, setStarting] = useState(false);
   const [generationError, setGenerationError] = useState<string | null>(null);
+  const [showOptions, setShowOptions] = useState(false);
   const [selection, setSelection] = useState<{ id: string; trigger: HTMLElement } | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const { expanded, setExpanded, container, button } = useGraphFullscreen();
 
+  useEffect(() => { setShowOptions(false); }, [paper.id]);
   useEffect(() => { if (tab !== 'mindmap') setExpanded(false); }, [tab, setExpanded]);
 
   const fitSoon = useCallback(() => {
@@ -292,15 +294,12 @@ function MindmapInner() {
     <div ref={container} role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined} aria-label={expanded ? '마인드맵 전체 화면' : undefined}
       className={expanded ? 'figure-fullscreen no-drag fixed inset-0 z-[100] flex flex-col bg-canvas text-fg' : 'flex h-full flex-col'}>
       <div className="flex shrink-0 flex-col gap-2 border-b border-line px-3 py-2">
-        <AiUsageNotice profile="heavy" requests={1} />
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button className={btn} disabled={!canGenerate} onClick={() => void generate()}>
-            {starting ? '요청 중…' : generationFailed || artifact ? '다시 생성' : '생성'}
-          </button>
-          <button className={btn} disabled={!artifact || job.running || starting} onClick={() => void autoArrange()}>
+        <h2 className="text-[14px] font-semibold text-fg">마인드맵</h2>
+        {artifact && <div className="flex flex-wrap items-center gap-1.5">
+          <button className={btn} disabled={job.running || starting} onClick={() => void autoArrange()}>
             자동 정렬
           </button>
-          <button
+          {!compact && <button
             className={
               big
                 ? 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-inverse bg-inverse px-2 text-[12px] text-inverse-fg transition-[transform,background-color,color,border-color,opacity] duration-150 ease-out hover:opacity-90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50'
@@ -309,16 +308,24 @@ function MindmapInner() {
             onClick={() => setPdfMode(big ? 'split' : 'full-panel')}
           >
             {big ? 'PDF와 함께 보기' : '크게 보기'}
-          </button>
+          </button>}
           <button ref={button} className={btn} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
             {expanded ? '닫기 (Esc)' : '전체 화면'}
           </button>
-          {artifact && (
-            <span className="ml-auto flex min-w-0 items-center gap-1 truncate text-[11px] text-fg-dim">
-              <ModelBadge by={artifact.by} />
-              <span className="shrink-0">· {artifact.updatedAt.slice(0, 10)}</span>
-            </span>
-          )}
+          <button className={btn} aria-expanded={showOptions} aria-controls="mindmap-generation" onClick={() => setShowOptions((open) => !open)}>마인드맵 다시 만들기 옵션</button>
+          <span className="ml-auto flex min-w-0 items-center gap-1 truncate text-[11px] text-fg-dim">
+            <ModelBadge by={artifact.by} />
+            <span className="shrink-0">· {artifact.updatedAt.slice(0, 10)}</span>
+          </span>
+        </div>}
+        <div id="mindmap-generation" hidden={!!artifact && !showOptions} className="space-y-2">
+          {artifact !== undefined && (!artifact || showOptions) && <>
+            {!artifact && <p className="text-[13px] text-fg-muted">논문의 구조를 한눈에 볼 수 있는 마인드맵을 만듭니다.</p>}
+            <AiUsageNotice profile="heavy" requests={1} />
+            <button className={btn} disabled={!canGenerate} onClick={() => void generate()}>
+              {starting ? '요청 중…' : artifact ? '마인드맵 다시 만들기' : generationFailed ? '다시 생성' : '마인드맵 만들기'}
+            </button>
+          </>}
         </div>
         {generationError ? <p role="alert" className="text-[13px] text-danger">마인드맵 생성 실패: {generationError}</p>
           : <JobBar job={job.job} onCancel={() => void job.cancel()} label="마인드맵 생성 중…" />}
@@ -378,9 +385,6 @@ function MindmapInner() {
             </div>}
           </section>}
         </>}
-        {artifact === null && canGenerate && !generationFailed && (
-          <div className="p-6 text-[13px] text-fg-muted">논문 구조를 마인드맵으로 만듭니다. 위의 <b>생성</b>을 누르세요.</div>
-        )}
       </div>
     </div>
   );

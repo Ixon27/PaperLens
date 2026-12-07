@@ -7,6 +7,7 @@ import { PAREN_CITATION_FIELDS, resolveField } from '../../shared/fields';
 import { usePaper } from '../state/paper';
 import { useSyncHover } from '../state/syncHover';
 import { useViewer } from '../state/viewer';
+import { entryReadingPage, flushReadingPage, readingPage, rememberReadingPage } from '../state/readingPosition';
 import type { BlockDto, HighlightDto, HighlightPosition } from '../types';
 import { HighlightContainer, type AppHighlight } from './HighlightContainer';
 import { SelectionTip } from './SelectionTip';
@@ -179,13 +180,23 @@ export function PdfPane() {
   const [pageInput, setPageInput] = useState<string | null>(null);
   const areaModeRef = useRef(areaMode);
   areaModeRef.current = areaMode;
-  const registeredViewer = useRef<unknown>(null);
+  const paperRef = useRef(paper);
+  paperRef.current = paper;
+  const latestUtils = useRef<PdfHighlighterUtils | null>(null);
+  const registration = useRef<{ viewer: PDFViewer; ready: boolean; dispose(): void } | null>(null);
   /** The viewer and the node in its scroll container that holds the explain markers and cards. */
   const [explain, setExplain] = useState<{ viewer: PDFViewer; host: HTMLDivElement } | null>(null);
   const [cite, setCite] = useState<{ hit: CiteHit; pos: PopoverPos } | null>(null);
   const closeCite = useCallback(() => setCite(null), []);
   const citationOpen = cite !== null;
   const citeViewer = explain?.viewer;
+
+  useLayoutEffect(() => () => {
+    registration.current?.dispose();
+    registration.current = null;
+    utilsRef.current = null;
+    flushReadingPage(paper.id);
+  }, [paper.id, utilsRef]);
 
   useLayoutEffect(() => {
     if (!citationOpen || !citeViewer) return;
@@ -229,33 +240,64 @@ export function PdfPane() {
 
   const onUtils = useCallback(
     (utils: PdfHighlighterUtils) => {
-      utilsRef.current = utils;
+      latestUtils.current = utils;
       const v = utils.getViewer();
-      if (!v || registeredViewer.current === v) return;
-      registeredViewer.current = v;
+      if (!v) return;
+      if (registration.current?.viewer === v) {
+        if (registration.current.ready) utilsRef.current = utils;
+        return;
+      }
+      registration.current?.dispose();
       v.container.tabIndex = 0;
       v.container.setAttribute('role', 'region');
       v.container.setAttribute('aria-label', 'PDF 본문');
-      v.eventBus.on('pagechanging', (e: { pageNumber: number }) => setCurrentPage(e.pageNumber));
-      v.eventBus.on('pagesinit', () => setNumPages(v.pagesCount));
-      // Inside the scroll container: scrolls with the pages, and page offsets share its origin.
+      // Explain markers are placed in the same scroll coordinate space as the PDF pages.
       const host = document.createElement('div');
       host.className = 'pr-explain-host';
       v.container.appendChild(host);
-      // utilsRef runs during PdfHighlighter's render; defer our state updates.
-      setTimeout(() => {
-        if (v.pagesCount) setNumPages(v.pagesCount);
+      const onPage = ({ pageNumber }: { pageNumber: number }) => {
+        if (!active.ready) return;
+        setCurrentPage(pageNumber);
+        rememberReadingPage(paperRef.current, pageNumber);
+      };
+      const initialize = () => {
+        if (active.ready || !v.getPageView(0)) return;
+        // Let PDF.js finish its own first-page layout/visibility update before restoring a page.
+        // Publish the viewer only after restoration so a source/quote jump cannot be overwritten.
+        queueMicrotask(() => {
+          if (registration.current !== active || active.ready) return;
+          const total = v.pagesCount;
+          const entry = entryReadingPage(window.location.hash, total);
+          v.currentPageNumber = entry ?? Math.min(readingPage(paperRef.current), total);
+          active.ready = true;
+          utilsRef.current = latestUtils.current;
+          setCurrentPage(v.currentPageNumber);
+          setNumPages(total);
+          if (entry !== undefined) rememberReadingPage(paperRef.current, entry);
+        });
+      };
+      // utilsRef itself runs during PdfHighlighter's render. If pagesinit already fired,
+      // defer React updates until the end of that render.
+      const setup = setTimeout(() => {
+        initialize();
         setExplain({ viewer: v, host });
       }, 0);
+      const active = {
+        viewer: v,
+        ready: false,
+        dispose() {
+          clearTimeout(setup);
+          v.eventBus.off('pagechanging', onPage);
+          v.eventBus.off('pagesinit', initialize);
+          host.remove();
+        },
+      };
+      registration.current = active;
+      v.eventBus.on('pagechanging', onPage);
+      v.eventBus.on('pagesinit', initialize);
     },
     [utilsRef, setCurrentPage, setNumPages],
   );
-
-  // The lib applies pdfScaleValue only on resize, so also push it to the viewer directly.
-  useEffect(() => {
-    const v = utilsRef.current?.getViewer();
-    if (v) v.currentScaleValue = String(scale);
-  }, [scale, utilsRef]);
 
   const updateRef = useRef(updateHighlight);
   updateRef.current = updateHighlight;
@@ -293,6 +335,12 @@ export function PdfPane() {
     return () => pane.removeEventListener('wheel', onWheel, true);
   }, [utilsRef]);
 
+  const turnTo = (page: number) => {
+    if (!Number.isInteger(page) || page < 1 || page > numPages) return;
+    jumpToPage(page);
+    rememberReadingPage(paper, page);
+  };
+
   return (
     <div className="flex h-full flex-col">
       <div className="reader-pdf-toolbar">
@@ -301,12 +349,12 @@ export function PdfPane() {
           onSubmit={(event) => {
             event.preventDefault();
             if (pageInput === null) return;
-            jumpToPage(Number(pageInput));
+            turnTo(Number(pageInput));
             setPageInput(null);
           }}
         >
           <button type="button" className="reader-button reader-icon-button" aria-label="이전 쪽" title="이전 쪽" aria-disabled={!numPages || currentPage <= 1} onClick={() => {
-            if (numPages && currentPage > 1) jumpToPage(currentPage - 1);
+            turnTo(currentPage - 1);
           }}>
             <ChevronLeft size={16} aria-hidden="true" />
           </button>
@@ -329,7 +377,7 @@ export function PdfPane() {
             <span aria-hidden="true">/ </span><span className="sr-only">전체 쪽 수: </span>{numPages || paper.pageCount || '–'}
           </span>
           <button type="button" className="reader-button reader-icon-button" aria-label="다음 쪽" title="다음 쪽" aria-disabled={!numPages || currentPage >= numPages} onClick={() => {
-            if (numPages && currentPage < numPages) jumpToPage(currentPage + 1);
+            turnTo(currentPage + 1);
           }}>
             <ChevronRight size={16} aria-hidden="true" />
           </button>

@@ -128,13 +128,13 @@ function PaperExportDialog({ paperId, onClose }: { paperId: string; onClose(): v
         취소
       </button>
       <button className={primaryBtnCls} disabled={!canSave} onClick={() => void submit()}>
-        {saving ? '내보내는 중…' : '내보내기'}
+        {saving ? '내보내는 중…' : 'Obsidian 노트 내보내기'}
       </button>
     </>
   );
 
   return (
-    <Dialog title="내보내기" onClose={onClose} footer={footer} width={560} dismissible={!saving}>
+    <Dialog title="Obsidian 노트 내보내기" onClose={onClose} footer={footer} width={560} dismissible={!saving}>
       {!preview ? (
         previewError ? (
           <div className="space-y-2">

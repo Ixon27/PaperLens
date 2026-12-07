@@ -70,6 +70,7 @@ function paperDto(p: PaperRow) {
     fieldSuggested: isFieldId(p.field_suggested) ? p.field_suggested : null,
     createdAt: p.created_at,
     lastOpenedAt: p.last_opened_at,
+    lastReadPage: p.last_read_page,
     starred: p.starred === 1,
     readStatus: p.read_status,
     folderId: p.folder_id,
@@ -155,6 +156,20 @@ papers.post('/papers/:id/opened', (c) => {
     throw new HttpError(404, '논문을 찾을 수 없습니다');
   }
   return c.json({ ok: true });
+});
+
+papers.put('/papers/:id/reading-position', async (c) => {
+  const body = await c.req.json<{ page?: unknown }>().catch(() => { throw new HttpError(400, '올바른 쪽 번호를 보내세요'); });
+  const page = body?.page;
+  const paper = requirePaper(c.req.param('id'));
+  if (!paper.pdf_file || typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1 ||
+      (paper.page_count !== null && page > paper.page_count)) {
+    throw new HttpError(400, 'PDF에 있는 쪽 번호를 지정하세요');
+  }
+  if (page !== paper.last_read_page) {
+    db.prepare('UPDATE papers SET last_read_page=? WHERE id=?').run(page, paper.id);
+  }
+  return c.json({ page });
 });
 
 papers.get('/papers/:id', (c) => {

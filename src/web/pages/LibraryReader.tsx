@@ -5,7 +5,7 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'wouter';
 import type { PaperDto } from '../types';
-import { readingPage, rememberReadingPage } from '../state/readingPosition';
+import { flushReadingPage, readingPage, rememberReadingPage } from '../state/readingPosition';
 import './LibraryReader.css';
 
 const MAX_BITMAP_EDGE = 4096;
@@ -117,7 +117,9 @@ function LibraryPdfPage({ pdf, pageNumber }: { pdf: PDFDocumentProxy; pageNumber
 function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
   const paperId = encodeURIComponent(paper.id);
   const [document, setDocument] = useState<PDFDocumentProxy | 'missing' | 'error' | null>(null);
-  const [requestedPage, setRequestedPage] = useState(() => readingPage(paper.id));
+  const [requestedPage, setRequestedPage] = useState(() => readingPage(paper));
+
+  useEffect(() => () => flushReadingPage(paper.id), [paper.id]);
 
   useEffect(() => {
     if (!paper.hasPdf) return;
@@ -140,7 +142,8 @@ function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
   const pageNumber = Math.min(requestedPage, total || paper.pageCount || requestedPage);
   const turn = (direction: -1 | 1) => {
     const next = Math.min(total, Math.max(1, pageNumber + direction));
-    rememberReadingPage(paper.id, next);
+    if (next === pageNumber) return;
+    rememberReadingPage(paper, next);
     setRequestedPage(next);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -149,12 +152,12 @@ function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
     event.preventDefault();
     turn(event.key === 'ArrowLeft' ? -1 : 1);
   };
-  const anchor = pageNumber > 1 ? `#p-${pageNumber}` : '';
+  const anchor = pdf ? `#p-${pageNumber}` : '';
   const workspace = `/paper/${paperId}`;
   const analysisState = paper.status.analysisState ?? (paper.status.analysis ? 'complete' : 'none');
   const running = paper.status.analysisRunning ?? (paper.job?.kind === 'analysis' && (paper.job.status === 'queued' || paper.job.status === 'running'));
   const canAnalyze = running || analysisState !== 'none' || (paper.hasPdf && paper.status.blockCount > 0);
-  const analysisLabel = running ? '진행 상황 보기' : analysisState === 'complete' ? '분석 결과 보기' : analysisState === 'partial' ? '부분 분석 보기' : '분석 열기';
+  const analysisLabel = running ? '진행 상황 보기' : analysisState === 'complete' ? '분석 결과 보기' : analysisState === 'partial' ? '부분 분석 보기' : '심층 분석 열기';
 
   return (
     <section className="library-reader" aria-label="PDF 미리보기" onKeyDown={onKeyDown}>

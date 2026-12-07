@@ -14,6 +14,13 @@
   overflow-wrap: anywhere;
 }
 
+.pr-selection-actions { padding: 4px 6px; }
+.pr-selection-actions + .pr-selection-actions { border-block-start: 1px solid var(--pr-line); }
+.pr-selection-actions > p { padding-inline: 2px; font-size: 12px; line-height: 1.4; }
+.pr-selection-actions > p:first-child { font-weight: 650; }
+.pr-selection-actions > p span, .pr-selection-actions > p:last-child { color: var(--pr-fg-muted); font-weight: 400; }
+.pr-selection-actions__buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+
 .pr-selection-tip > .pr-selection-body,
 .pr-reading-term > :first-child {
   max-width: 100%;

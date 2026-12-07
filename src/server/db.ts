@@ -47,6 +47,8 @@ const columnsOf = (table: string) => new Set((db.prepare(`PRAGMA table_info(${ta
 if (!columnsOf('papers').has('layout_version')) db.exec('ALTER TABLE papers ADD COLUMN layout_version INTEGER NOT NULL DEFAULT 0');
 if (!columnsOf('papers').has('starred')) db.exec('ALTER TABLE papers ADD COLUMN starred INTEGER NOT NULL DEFAULT 0 CHECK(starred IN (0,1))');
 if (!columnsOf('papers').has('read_status')) db.exec("ALTER TABLE papers ADD COLUMN read_status TEXT NOT NULL DEFAULT 'unread' CHECK(read_status IN ('unread','reading','read'))");
+// Local reading position is independent of the paper's syncable reading status.
+if (!columnsOf('papers').has('last_read_page')) db.exec('ALTER TABLE papers ADD COLUMN last_read_page INTEGER NOT NULL DEFAULT 1 CHECK(last_read_page >= 1)');
 if (!columnsOf('blocks').has('kind')) db.exec("ALTER TABLE blocks ADD COLUMN kind TEXT NOT NULL DEFAULT 'body'");
 if (!columnsOf('blocks').has('spans')) db.exec("ALTER TABLE blocks ADD COLUMN spans TEXT NOT NULL DEFAULT '[]'");
 if (!columnsOf('artifacts').has('made_by')) db.exec('ALTER TABLE artifacts ADD COLUMN made_by TEXT');
@@ -150,6 +152,7 @@ export interface PaperRow {
   created_at: string;
   updated_at: string;
   last_opened_at: string | null;
+  last_read_page: number;
   starred: number;
   read_status: 'unread' | 'reading' | 'read';
   folder_id: string | null;

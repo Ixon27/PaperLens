@@ -1,5 +1,5 @@
-import { useMemo, useState, type CSSProperties } from 'react';
-import { useToast } from '../components/Toast';
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { primaryBtnCls, smallBtnCls, smallDangerBtnCls } from '../components/Dialog';
 import { toAppHighlight } from '../pdf/PdfPane';
 import { usePaper } from '../state/paper';
 import { useViewer } from '../state/viewer';
@@ -7,6 +7,7 @@ import { HIGHLIGHT_COLORS, HIGHLIGHT_NAMES, type HighlightColor, type HighlightD
 
 export function HighlightsPanel() {
   const { paper, highlights } = usePaper();
+  const [editingId, setEditingId] = useState<string | null>(null);
   const sorted = useMemo(
     () =>
       [...highlights].sort(
@@ -34,8 +35,9 @@ export function HighlightsPanel() {
         <section key={page} className="mb-4">
           <h3 className="mb-1.5 text-[12px] font-medium tabular-nums text-fg-muted">{page}쪽</h3>
           <ul className="flex flex-col gap-2">
-            {list.map((h) => (
-              <HighlightItem key={h.id} h={h} />
+            {list.map((h, index) => (
+              <HighlightItem key={h.id} h={h} label={`${page}쪽 ${index + 1}번째 하이라이트`} editing={editingId === h.id}
+                onEdit={() => setEditingId(h.id)} onClose={() => setEditingId((current) => current === h.id ? null : current)} />
             ))}
           </ul>
         </section>
@@ -44,54 +46,113 @@ export function HighlightsPanel() {
   );
 }
 
-function HighlightItem({ h }: { h: HighlightDto }) {
+type NoteDraft = { note?: string; color?: HighlightColor };
+
+function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto; label: string; editing: boolean; onEdit(): void; onClose(): void }) {
   const { paper, updateHighlight, deleteHighlight } = usePaper();
   const { utilsRef, numPages } = useViewer();
-  const [note, setNote] = useState(h.note ?? '');
-  const toast = useToast();
-  const fail = (e: unknown) => toast((e as Error).message, { tone: 'error' });
+  const [draft, setDraft] = useState<NoteDraft | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const editorRegion = useRef<HTMLDivElement>(null);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const activeEditor = useRef(false);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    activeEditor.current = editing;
+    if (editing) editor.current?.focus();
+    else if (restoreFocus.current) editButton.current?.focus({ preventScroll: true });
+    restoreFocus.current = false;
+  }, [editing]);
+
+  const note = draft?.note?.trim() || null;
+  const color = draft?.color;
+  const changeNote = draft?.note !== undefined && note !== (h.note ?? null);
+  const changeColor = color !== undefined && color !== h.color;
+  const dirty = changeNote || changeColor;
+  const canJump = paper.hasPdf && h.position.boundingRect.pageNumber <= numPages;
+
+  function closeEditor() {
+    restoreFocus.current = activeEditor.current && !!editorRegion.current?.contains(document.activeElement);
+    setDraft(null);
+    setError(null);
+    onClose();
+  }
+
+  async function save() {
+    if (!draft || !dirty || pending) return;
+    setPending(true);
+    setError(null);
+    try {
+      await updateHighlight(h.id, { ...(changeNote ? { note } : {}), ...(changeColor ? { color } : {}) });
+      closeEditor();
+    } catch (e) {
+      setError(`메모를 저장하지 못했습니다: ${(e as Error).message}`);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function remove() {
+    if (pending || !confirm('이 하이라이트와 메모를 삭제할까요?')) return;
+    setPending(true);
+    setError(null);
+    try {
+      await deleteHighlight(h.id);
+      onClose();
+    } catch (e) {
+      setError(`하이라이트를 삭제하지 못했습니다: ${(e as Error).message}`);
+      setPending(false);
+    }
+  }
 
   return (
-    <li className="border-b border-line py-3 last:border-0">
-      <button className="flex w-full items-start gap-2 rounded-md text-left" disabled={!paper.hasPdf || h.position.boundingRect.pageNumber > numPages} onClick={() => utilsRef.current?.scrollToHighlight(toAppHighlight(h))} title="PDF에서 보기">
-        <span className="mt-1 h-3 w-3 shrink-0 rounded-full ring-1 ring-fg/15" style={{ background: HIGHLIGHT_COLORS[h.color] }} />
-        {h.type === 'area' && h.imageUrl ? (
-          <img src={h.imageUrl} alt="영역 하이라이트" className="max-h-40 max-w-full rounded border border-line" />
-        ) : (
-          <span className="line-clamp-4 text-[13px] leading-snug text-fg">{h.text}</span>
-        )}
-      </button>
-      <textarea
-        className="pr-input mt-1.5 resize-y text-[12.5px]"
-        rows={2}
-        aria-label={`${h.position.boundingRect.pageNumber}쪽 하이라이트 메모`}
-        placeholder="메모 추가…"
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-        onBlur={() => {
-          if ((h.note ?? '') !== note.trim()) void updateHighlight(h.id, { note: note.trim() || null }).catch(fail);
-        }}
-      />
-      <div className="mt-1 flex items-center gap-1">
-        {(Object.keys(HIGHLIGHT_COLORS) as HighlightColor[]).map((c) => (
-          <button
-            key={c}
-            aria-label={HIGHLIGHT_NAMES[c]}
-            aria-pressed={h.color === c}
-            className="reader-note-color"
-            style={{ '--reader-highlight-color': HIGHLIGHT_COLORS[c] } as CSSProperties}
-            onClick={() => void updateHighlight(h.id, { color: c }).catch(fail)}
-          />
-        ))}
-        <button
-          className="ml-auto rounded px-1.5 text-[12px] text-fg-dim hover:bg-danger-soft hover:text-danger"
-          onClick={() => {
-            if (confirm('이 하이라이트를 지울까요?')) void deleteHighlight(h.id).catch(fail);
-          }}
-        >
-          삭제
-        </button>
+    <li className="space-y-2 rounded-xl border border-line bg-surface p-3">
+      <div className="flex items-start gap-2">
+        <span aria-label={HIGHLIGHT_NAMES[h.color]} role="img" className="mt-1 h-3 w-3 shrink-0 rounded-full ring-1 ring-fg/15" style={{ background: HIGHLIGHT_COLORS[h.color] }} />
+        {h.type === 'area' && h.imageUrl ? <img src={h.imageUrl} alt="영역 하이라이트" className="min-w-0 max-h-40 rounded border border-line object-contain" />
+          : h.text ? <HighlightQuote text={h.text} />
+          : <span className="text-[13px] text-fg-muted">영역 하이라이트</span>}
       </div>
+      {h.note && <p className="whitespace-pre-wrap break-words border-l-2 border-line-strong pl-3 text-[13px] leading-relaxed text-fg"><span className="sr-only">저장된 메모: </span>{h.note}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={smallBtnCls} disabled={!canJump} onClick={() => utilsRef.current?.scrollToHighlight(toAppHighlight(h))}>PDF 원문 보기</button>
+        {!editing && <button type="button" ref={editButton} className={smallBtnCls} aria-label={`${label} 메모 편집`} onClick={() => {
+          if (!draft) setDraft({});
+          onEdit();
+        }}>메모 편집</button>}
+        {!editing && (pending || dirty) && <span role="status" className="text-[12px] text-fg-muted">{pending ? '저장 작업 중…' : '저장하지 않은 변경 있음'}</span>}
+      </div>
+      {editing && draft && <div ref={editorRegion} className="space-y-2 border-t border-line pt-2">
+        <textarea ref={editor} className="pr-input resize-y text-[13px]" rows={3} aria-label={`${label} 메모`} placeholder="메모 추가…" value={draft.note ?? h.note ?? ''}
+          readOnly={pending} onChange={(e) => { setDraft({ ...draft, note: e.target.value }); setError(null); }} />
+        <div role="group" aria-label="하이라이트 색" className="flex flex-wrap items-center gap-2">
+          {(Object.keys(HIGHLIGHT_COLORS) as HighlightColor[]).map((color) => (
+            <button type="button" key={color} aria-label={HIGHLIGHT_NAMES[color]} aria-pressed={(draft.color ?? h.color) === color} aria-disabled={pending}
+              className="reader-note-color aria-disabled:opacity-50" style={{ '--reader-highlight-color': HIGHLIGHT_COLORS[color] } as CSSProperties}
+              onClick={() => { if (!pending) setDraft({ ...draft, color }); }} />
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={`${primaryBtnCls} aria-disabled:opacity-50`} aria-disabled={!dirty || pending} onClick={() => void save()}>{pending ? '저장 작업 중…' : '변경 사항 저장'}</button>
+          <button type="button" className={`${smallBtnCls} aria-disabled:opacity-50`} aria-disabled={pending} onClick={() => { if (!pending) closeEditor(); }}>{dirty ? '변경 취소' : '편집 닫기'}</button>
+          <button type="button" className={`${smallDangerBtnCls} ml-auto aria-disabled:opacity-50`} aria-disabled={pending} onClick={() => void remove()}>하이라이트 삭제</button>
+        </div>
+      </div>}
+      {error && <p role="alert" className="break-words text-[13px] text-danger">{error}</p>}
     </li>
   );
+}
+
+function HighlightQuote({ text }: { text: string }) {
+  const quote = 'whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg';
+  if (text.length <= 220 && text.split('\n', 5).length < 5) return <blockquote className={`min-w-0 ${quote}`}>{text}</blockquote>;
+  return <details className="group min-w-0 flex-1">
+    <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
+      <span className={`line-clamp-3 group-open:hidden ${quote}`}>{text.slice(0, 220)}{text.length > 220 && '…'}</span>
+      <span className="text-[12px] font-medium text-accent"><span className="group-open:hidden">인용문 전체 보기</span><span className="hidden group-open:inline">인용문 접기</span></span>
+    </summary>
+    <blockquote className={`mt-1 ${quote}`}>{text}</blockquote>
+  </details>;
 }

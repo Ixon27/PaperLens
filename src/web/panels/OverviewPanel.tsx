@@ -12,6 +12,7 @@ import { Markdown, PageChip } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { splitSections } from '../components/SectionedMarkdown';
 import { useCopy, useToast } from '../components/Toast';
+import { useBackgroundResultView } from '../state/backgroundNotices';
 import { usePaper } from '../state/paper';
 import { useArtifact } from '../state/useArtifact';
 import type { DiscussionRequest } from '../state/discussionRequests';
@@ -50,6 +51,8 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 
 /** Summary and optional reading tools share a scroll; the question box stays pinned below. */
 export function OverviewPanel() {
+  const { paper } = usePaper();
+  const { tab, panelVisible, resultFocus, takeResultFocus } = useViewer();
   const [open, setOpenState] = useState(readOpen);
   const reveal = useCallback((id: SectionId) => {
     setOpenState((state) => state[id] ? state : { ...state, [id]: true });
@@ -60,6 +63,20 @@ export function OverviewPanel() {
   }, []);
   const revealKeywords = useCallback(() => reveal('keywords'), [reveal]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inView = panelVisible && tab === 'overview';
+  useBackgroundResultView({ kind: 'tool', tool: 'summary' }, inView && (open.tldr || open.summary), paper.id);
+  useBackgroundResultView({ kind: 'tool', tool: 'keywords' }, inView && open.keywords, paper.id);
+
+  useLayoutEffect(() => {
+    if (!inView || (resultFocus?.tool !== 'summary' && resultFocus?.tool !== 'keywords')) return;
+    const section = resultFocus.tool === 'keywords' ? 'keywords' : 'tldr';
+    reveal(section);
+    if (section === 'tldr') reveal('summary');
+    const heading = scrollRef.current?.querySelector<HTMLButtonElement>(`#overview-${section}`);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    takeResultFocus(resultFocus.nonce);
+  }, [inView, resultFocus, reveal, takeResultFocus]);
   /** Follow the streaming answer; set by sending, cleared when the reader scrolls up. */
   const stickRef = useRef(false);
   const onActivity = useCallback(() => {

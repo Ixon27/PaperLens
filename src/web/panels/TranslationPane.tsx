@@ -299,13 +299,14 @@ function TermLookup({ paperId, page }: { paperId: string; page: number }) {
 
 export function TranslationPane({ visible }: { visible: boolean }) {
   const { paper, blocks, setBlocks, reloadBlocks, reloadPaper } = usePaper();
-  const { currentPage, numPages, scrollToBlock, revealSource } = useViewer();
+  const { currentPage, numPages, scrollToBlock, revealSource, resultFocus, takeResultFocus } = useViewer();
   const { hover, setHover, clearHover } = useSyncHover();
   const toast = useToast();
   const [sync, setSync] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const lastWheelRef = useRef(0);
+  const syncedPage = useRef<number | undefined>(undefined);
 
   const job = useJob('translation', {
     onEvent(event, data) {
@@ -368,15 +369,24 @@ export function TranslationPane({ visible }: { visible: boolean }) {
     return () => container.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Follow the active PDF page without moving a hidden pane or interrupting local scrolling.
+  // Reopening the pane on the same PDF page must not discard the reader's place in the translation.
   const activePage = visible && sync ? pages.findLast(([page]) => page <= currentPage)?.[0] : undefined;
   useEffect(() => {
-    if (activePage === undefined || Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
+    if (!sync) syncedPage.current = undefined;
+    if (activePage === undefined || activePage === syncedPage.current) return;
     const pane = scrollRef.current;
     const section = pane?.querySelector(`[data-page="${activePage}"]`);
     if (!pane || !section) return;
+    syncedPage.current = activePage;
+    if (Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
     pane.scrollTop += section.getBoundingClientRect().top - pane.getBoundingClientRect().top - (headerRef.current?.offsetHeight ?? 0);
-  }, [activePage]);
+  }, [activePage, sync]);
+
+  useLayoutEffect(() => {
+    if (!visible || resultFocus?.tool !== 'translation') return;
+    (headerRef.current ?? scrollRef.current)?.focus({ preventScroll: true });
+    takeResultFocus(resultFocus.nonce);
+  }, [visible, resultFocus, takeResultFocus]);
 
   /** Entering a sentence takes the hover; leaving clears it only if this pane set it. */
   const onHover = useCallback(
@@ -414,7 +424,7 @@ export function TranslationPane({ visible }: { visible: boolean }) {
 
   if (!blocks || !total) {
     return (
-      <div ref={scrollRef} className={`h-full overflow-y-auto p-6 text-[13px] ${blocks ? 'text-fg-muted' : 'text-fg-dim'}`}>
+      <div ref={scrollRef} tabIndex={-1} className={`h-full overflow-y-auto p-6 text-[13px] ${blocks ? 'text-fg-muted' : 'text-fg-dim'}`}>
         {blocks ? '번역할 문단이 없습니다.' : '불러오는 중…'}
       </div>
     );
@@ -427,7 +437,7 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   return (
     <div ref={scrollRef} className="h-full overflow-y-auto pb-10" tabIndex={-1}>
       {visible && <TermPicker scrollRef={scrollRef} paperId={paper.id} pageOf={pageOf} />}
-      <div ref={headerRef} className="sticky top-0 z-10 border-b border-line bg-surface/85 px-4 py-2 backdrop-blur-md">
+      <div ref={headerRef} tabIndex={-1} role="group" aria-label="번역 상태" className="sticky top-0 z-10 border-b border-line bg-surface px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
           {!job.running &&
             (done === 0 ? (

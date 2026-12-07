@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type MutableRefObject } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
 import {
+  ArrowLeft,
   BookOpen,
   Download,
   Ellipsis,
@@ -26,6 +27,7 @@ import { JobBar } from '../components/JobBar';
 import { useToast } from '../components/Toast';
 import { ComparisonDialog } from '../components/ComparisonDialog';
 import { useGlassRegion } from '../state/glass';
+import { forgetReadingPage } from '../state/readingPosition';
 import type { FolderDto, PaperDto, SyncStatusDto } from '../types';
 import { LibraryReader } from './LibraryReader';
 import './Library.css';
@@ -125,8 +127,10 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const params = new URLSearchParams(search);
   const folder = params.get('folder') || 'all';
   const resumeId = params.get('comparison') || undefined;
+  const resumeJobId = params.get('comparisonJob') || undefined;
   const resumeAnchor = params.get('claim') || undefined;
   params.delete('comparison');
+  params.delete('comparisonJob');
   params.delete('claim');
   const libraryHref = params.size ? `${location}?${params}` : location;
   const [data, setData] = useState<LibraryData | null>(null);
@@ -135,7 +139,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
   const [view, setView] = useState(viewState.current);
   const { q, filter, reading } = view;
-  const [searchOpen, setSearchOpen] = useState(() => !!view.q);
+  const [compactPreview, setCompactPreview] = useState(false);
   useLayoutEffect(() => { viewState.current = view; }, [view, viewState]);
   const [sort, setSort] = useState<Sort>(() => {
     const stored = localStorage.getItem(SORT_KEY);
@@ -165,7 +169,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const headingRef = useRef<HTMLHeadingElement>(null);
   const selectionRef = useRef<HTMLButtonElement>(null);
   const filterRef = useRef<HTMLElement>(null);
-  const manageRef = useRef<HTMLElement>(null);
+  const startSelectionRef = useRef<HTMLButtonElement>(null);
+  const backToListRef = useRef<HTMLButtonElement>(null);
   const folderRef = useRef(folder);
   folderRef.current = folder;
   const libraryRequest = useRef<AbortController | null>(null);
@@ -349,6 +354,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     : undefined;
   const active = retainedPreview ?? (listReady ? visible[activeIndex] ?? visible[0] : undefined);
   const activeId = active?.id;
+  const showCompactPreview = compactPreview && activeId !== undefined && !selectionMode;
   const comparisonPapers = useMemo(() => comparisonIds?.flatMap((id) => {
     const paper = data?.papers.find((paper) => paper.id === id);
     return paper ? [paper] : [];
@@ -359,16 +365,15 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   useLayoutEffect(() => {
     const list = listRef.current;
     const row = activeId ? list?.querySelector<HTMLElement>('[data-active]') : null;
-    if (!list || !row) return;
+    if (!list?.clientHeight || !row) return;
     const top = row.offsetTop;
     const bottom = top + Math.min(row.offsetHeight, list.clientHeight);
     if (list.scrollTop > top) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-  }, [activeId, activeIndex, selectionMode, sort]);
-  const toggleSearch = () => {
-    if (searchOpen) setView((previous) => ({ ...previous, q: '' }));
-    else requestAnimationFrame(() => searchRef.current?.focus());
-    setSearchOpen(!searchOpen);
+  }, [activeId, activeIndex, selectionMode, showCompactPreview, sort]);
+  const backToList = () => {
+    setCompactPreview(false);
+    requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>('[data-active] .library-row-main')?.focus({ preventScroll: true }));
   };
   const clearSearch = () => {
     setView((previous) => ({ ...previous, q: '' }));
@@ -376,7 +381,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   };
   const clearFilters = () => {
     setView((previous) => ({ ...previous, filter: 'all', reading: 'all' }));
-    if (searchOpen) searchRef.current?.focus();
+    searchRef.current?.focus();
   };
 
   const doImport = useCallback(async (source: string | File[]) => {
@@ -434,6 +439,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       } else if (queryRef.current) {
         void loadSearch(queryRef.current);
       }
+      setCompactPreview(false);
       setImportOpen(false);
     } catch (error) {
       if (mounted.current) setImportFeedback({ kind, errors: [...errors, (error as Error).message] });
@@ -514,6 +520,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     if (!confirm(`이 논문을 삭제할까요?\n${paper.title}\n\nPDF, 하이라이트, 분석, 토론과 설명도 삭제됩니다.`)) return;
     try {
       await api(`/api/papers/${paper.id}`, { method: 'DELETE' });
+      forgetReadingPage(paper.id);
       headingRef.current?.focus({ preventScroll: true });
       void reload();
     } catch (error) {
@@ -537,7 +544,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   };
 
   return (
-    <div className="library-workspace">
+    <div className="library-workspace" data-compact-preview={showCompactPreview || undefined}>
       <button
         className="library-quiet library-icon library-sidebar-toggle no-drag"
         aria-label={sidebarOpen ? '사이드바 닫기' : '사이드바 열기'}
@@ -594,7 +601,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       </header>
 
       <div className="library-content">
-        <section className="library-list" aria-label="논문 목록">
+        <section className="library-list" id="library-paper-list" aria-label="논문 목록">
           <div>
             {importing && !importOpen && <p role="status" className="sr-only">논문을 가져오는 중입니다.</p>}
             {importFeedback && !importOpen && (
@@ -629,6 +636,31 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                 </div>
               </div>
             )}
+            <div className="library-search" role="search" aria-label="현재 논문 목록">
+              <label htmlFor="library-search">논문 검색</label>
+              <div className="library-search-field">
+                <Search size={16} aria-hidden />
+                <input
+                  ref={searchRef}
+                  id="library-search"
+                  type="search"
+                  className={inputCls}
+                  placeholder="현재 목록에서 찾기"
+                  aria-describedby="library-search-hint"
+                  value={q}
+                  onChange={(event) => {
+                    const q = event.target.value;
+                    setView((previous) => ({ ...previous, q }));
+                  }}
+                />
+                {q && (
+                  <button className="library-quiet library-icon" aria-label="검색 지우기" title="검색 지우기" onClick={clearSearch}>
+                    <X size={14} aria-hidden />
+                  </button>
+                )}
+              </div>
+              <p id="library-search-hint">제목 · 저자 · 본문 · 하이라이트 · 메모</p>
+            </div>
           </div>
           <div className="library-list-scroll" ref={listRef}>
 
@@ -684,6 +716,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                     active={paper.id === activeId}
                     onActivate={() => {
                       if (activeId !== paper.id) setView((previous) => ({ ...previous, paperId: paper.id }));
+                      setCompactPreview(true);
+                      requestAnimationFrame(() => backToListRef.current?.focus({ preventScroll: true }));
                       void api(`/api/papers/${paper.id}/opened`, { method: 'POST' })
                         .then(reload)
                         .catch((error: Error) => toast(error.message, { tone: 'error' }));
@@ -735,37 +769,14 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                   <button className="library-quiet" disabled={!canCompare} aria-describedby={!canCompare ? 'library-selection-hint' : undefined}
                     onClick={() => setComparisonIds([...selected])}>비교</button>
                   <button className="library-quiet" disabled={!selected.size} onClick={() => setMoveIds([...selected])}>폴더로 이동</button>
-                  <button className="library-quiet" disabled={!selected.size} onClick={() => setExportOpen(true)}>내보내기</button>
+                  <button className="library-quiet" disabled={!selected.size} onClick={() => setExportOpen(true)}>목록 파일로 내보내기</button>
                   <button ref={selectionRef} className="library-quiet" onClick={() => {
                     setSelectionMode(false);
                     setSelected(new Set());
-                    manageRef.current?.focus();
+                    requestAnimationFrame(() => startSelectionRef.current?.focus({ preventScroll: true }));
                   }}>선택 끝내기</button>
                 </div>
                 {!canCompare && <p id="library-selection-hint">비교하려면 논문을 2~4편 선택하세요.</p>}
-              </div>
-            )}
-            {searchOpen && (
-              <div className="library-search" id="library-search-box" role="search" aria-label="라이브러리">
-                <Search size={16} aria-hidden />
-                <input
-                  ref={searchRef}
-                  id="library-search"
-                  type="search"
-                  className={inputCls}
-                  placeholder="제목 · 저자 · 본문 · 메모"
-                  aria-label="논문 검색"
-                  value={q}
-                  onChange={(event) => {
-                    const q = event.target.value;
-                    setView((previous) => ({ ...previous, q }));
-                  }}
-                />
-                {q && (
-                  <button className="library-quiet library-icon" aria-label="검색 지우기" title="검색 지우기" onClick={clearSearch}>
-                    <X size={14} aria-hidden />
-                  </button>
-                )}
               </div>
             )}
             {hasFilters && (
@@ -789,16 +800,6 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                 {data && !needsFolder && (listReady && query ? `${folderTotal}편 중 검색 결과 ${visible.length}편`
                   : listReady && hasFilters ? `${folderTotal}편 중 ${visible.length}편` : `${folderTotal}편`)}
               </p>
-              <button
-                className="library-quiet library-icon"
-                aria-label={searchOpen ? '검색 닫기' : '논문 검색'}
-                title={searchOpen ? '검색 닫기' : '논문 검색'}
-                aria-expanded={searchOpen}
-                aria-controls={searchOpen ? 'library-search-box' : undefined}
-                onClick={toggleSearch}
-              >
-                <Search size={16} aria-hidden />
-              </button>
               <details name="library-tools" className="library-tools" onKeyDown={collapseOnEscape}>
                 <summary ref={filterRef} className="library-quiet library-icon" data-filtered={hasFilters || undefined} aria-label="필터 및 정렬" title="필터 및 정렬">
                   <ListFilter size={16} aria-hidden />
@@ -857,27 +858,14 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                 </div>
               </details>
               <details name="library-tools" className="library-tools" onKeyDown={collapseOnEscape}>
-                <summary ref={manageRef} className="library-quiet library-icon" aria-label="라이브러리 관리" title="라이브러리 관리">
+                <summary className="library-quiet library-icon" aria-label="라이브러리 관리" title="라이브러리 관리">
                   <Ellipsis size={17} aria-hidden />
                 </summary>
                 <div className="library-tool-options">
-                  {!selectionMode && canSelect && (
-                    <button className="library-quiet" onClick={(event) => {
-                      closeDisclosure(event);
-                      setSelectionMode(true);
-                      requestAnimationFrame(() => selectionRef.current?.focus({ preventScroll: true }));
-                    }}>논문 선택</button>
-                  )}
                   <button className="library-quiet" onClick={(event) => {
                     closeDisclosure(event);
                     setComparisonIds([]);
                   }}>비교 기록</button>
-                  {!selectionMode && (
-                    <button className="library-quiet" disabled={!sortedAll.length} onClick={(event) => {
-                      closeDisclosure(event);
-                      setExportOpen(true);
-                    }}>내보내기</button>
-                  )}
                   <button className="library-quiet" onClick={(event) => {
                     closeDisclosure(event);
                     setFolderEditor('new');
@@ -897,9 +885,24 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                 </div>
               </details>
             </div>
+            {!selectionMode && (
+              <div className="library-list-actions" role="group" aria-label="목록 작업">
+                <button ref={startSelectionRef} className="library-quiet library-outline" disabled={!canSelect} onClick={() => {
+                  setCompactPreview(false);
+                  setSelectionMode(true);
+                  requestAnimationFrame(() => selectionRef.current?.focus({ preventScroll: true }));
+                }}>비교할 논문 선택</button>
+                <button className="library-quiet" aria-haspopup="dialog" disabled={!sortedAll.length} onClick={() => setExportOpen(true)}>
+                  <Download size={15} aria-hidden />목록 파일로 내보내기
+                </button>
+              </div>
+            )}
           </div>
         </section>
         <div className="library-reading-pane">
+          <button ref={backToListRef} className="library-quiet library-preview-back" aria-controls="library-paper-list" onClick={backToList}>
+            <ArrowLeft size={17} aria-hidden />논문 목록으로
+          </button>
           {active ? <LibraryReader key={active.id} paper={active} /> : (
             <div className="library-reader-empty">
               <FileText size={26} strokeWidth={1.35} aria-hidden />
@@ -991,15 +994,16 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       )}
       {(comparisonIds || resumeId) && (
         <ComparisonDialog
-          key={JSON.stringify([resumeId, resumeAnchor])}
+          key={JSON.stringify([resumeId, resumeJobId, resumeAnchor])}
           paperIds={comparisonIds ?? undefined}
           resumeId={resumeId}
+          resumeJobId={resumeJobId}
           resumeAnchor={resumeAnchor}
           selectedPapers={comparisonPapers}
           libraryHref={libraryHref}
           onClose={() => {
             setComparisonIds(null);
-            if (resumeId || resumeAnchor) navigate(libraryHref, { replace: true });
+            if (resumeId || resumeJobId || resumeAnchor) navigate(libraryHref, { replace: true });
           }}
         />
       )}
@@ -1400,7 +1404,7 @@ function LibraryExportDialog({
   };
   return (
     <Dialog
-      title="목록 내보내기"
+      title="목록 파일로 내보내기"
       onClose={onClose}
       dismissible={!saving}
       footer={(close) => (
@@ -1414,7 +1418,7 @@ function LibraryExportDialog({
         </>
       )}
     >
-      <Field label="내보낼 범위" hint="현재 정렬 순서를 유지합니다.">
+      <Field label="내보낼 범위" hint="현재 정렬 순서로 목록을 저장합니다. PDF 원문은 포함하지 않습니다.">
         <select
           aria-label="내보낼 범위"
           className={inputCls}
@@ -1423,8 +1427,8 @@ function LibraryExportDialog({
           onChange={(e) => setScope(e.target.value as typeof scope)}
         >
           <option value="all">라이브러리 전체 ({all.length}편)</option>
-          <option value="visible">현재 분류·검색 결과 ({visible.length}편)</option>
-          <option value="selected">선택한 논문 ({selectedPapers.length}편)</option>
+          <option value="visible">현재 목록 (폴더 · 검색 · 필터, {visible.length}편)</option>
+          <option value="selected">선택한 논문 (현재 목록 밖 포함, {selectedPapers.length}편)</option>
         </select>
       </Field>
       <Field label="파일 형식">

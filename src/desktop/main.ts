@@ -81,6 +81,25 @@ function isAppUrl(value: string) {
   catch { return false; }
 }
 
+/** Keep the loopback service alive for the final page write, but never let a hung renderer block Quit. */
+async function flushReadingPosition(owner: BrowserWindow | null) {
+  if (!owner || owner.isDestroyed()) return;
+  const page = owner.webContents;
+  if (page.isCrashed() || !isAppUrl(page.getURL())) return;
+  const deadline = Promise.withResolvers<void>();
+  const timer = setTimeout(deadline.resolve, 1500);
+  try {
+    await Promise.race([
+      page.executeJavaScript('window.__paperLensFlushReadingPosition?.()'),
+      deadline.promise,
+    ]);
+  } catch (error) {
+    log(`읽기 위치 마무리 실패: ${String(error)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The validated href, or null for anything the OS must not open (other schemes, credentials, the app itself). */
 function externalUrl(value: string, protocols: readonly string[] = ['https:', 'http:', 'obsidian:']) {
   try {
@@ -213,7 +232,7 @@ async function showWindow() {
     return;
   }
   const options: BrowserWindowConstructorOptions = {
-    title: 'PaperLens', width: 1440, height: 960, minWidth: 960, minHeight: 640,
+    title: 'PaperLens', width: 1440, height: 960, minWidth: 600, minHeight: 520,
     backgroundColor: themeBackground(), show: false,
     // macOS: the app's header is the title bar. Windows keeps its native frame and window buttons.
     ...(isMac ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 17 } } : {}),
@@ -236,6 +255,20 @@ async function showWindow() {
   }
   window = browser;
   glassWindow = glass;
+  let closing = false;
+  let allowClose = false;
+  browser.on('close', event => {
+    if (mayQuit || allowClose) return;
+    event.preventDefault();
+    if (closing || quitting) return;
+    closing = true;
+    void flushReadingPosition(browser).then(() => {
+      closing = false;
+      if (quitting || browser.isDestroyed()) return;
+      allowClose = true;
+      try { browser.close(); } finally { allowClose = false; }
+    });
+  });
   browser.once('closed', () => {
     if (window !== browser) return;
     window = null;
@@ -367,7 +400,7 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
-    void stopBackend().finally(() => { mayQuit = true; app.quit(); });
+    void flushReadingPosition(window).then(stopBackend).finally(() => { mayQuit = true; app.quit(); });
   });
   process.on('uncaughtException', error => { void fail(error); });
   process.on('unhandledRejection', error => { void fail(error); });

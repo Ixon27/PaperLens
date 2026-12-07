@@ -61,10 +61,11 @@ export function LineagePanel() {
 
 function LineageInner() {
   const { paper } = usePaper();
-  const { pdfMode, setPdfMode, tab } = useViewer();
+  const { pdfMode, setPdfMode, tab, compact } = useViewer();
   const { fitView } = useReactFlow();
   const [starting, setStarting] = useState(false);
   const [generationError, setGenerationError] = useState<string | null>(null);
+  const [showOptions, setShowOptions] = useState(false);
   const [active, setActive] = useState(() => new Set(roleLabels));
   const [selected, setSelected] = useState<string | null>(null);
   const [strand, setStrand] = useState<number | null>(null);
@@ -77,6 +78,7 @@ function LineageInner() {
     setGenerationError(null);
     setSelected(null);
     setStrand(null);
+    setShowOptions(false);
   }, [paper.id]);
   const job = useJob('lineage', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
   const lineage = result.data?.lineage ?? null;
@@ -145,25 +147,28 @@ function LineageInner() {
   const big = pdfMode === 'full-panel';
   return <div ref={container} role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined} aria-label={expanded ? '논문 계보 전체 화면' : undefined}
     className={expanded ? 'figure-fullscreen no-drag fixed inset-0 z-[100] flex flex-col overflow-y-auto bg-canvas text-fg' : 'flex h-full flex-col overflow-y-auto'}>
-    <div className="shrink-0 border-b border-line px-3 py-2">
-      <AiUsageNotice profile="heavy" detail="인용 데이터 조회와 별도로, 계보 설명 생성에 AI를 사용합니다." />
+    <header className="shrink-0 space-y-2 border-b border-line px-3 py-2">
+      <h2 className="text-[14px] font-semibold text-fg">논문 계보</h2>
       {lineage && <div className="flex flex-wrap items-center gap-2">
-        <button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button>
+        {!compact && <button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button>}
         <button ref={button} className={smallBtnCls} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{expanded ? '닫기 (Esc)' : '전체 화면'}</button>
-        <button className={smallBtnCls} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : generationFailed ? '다시 생성' : '다시 만들기'}</button>
+        <button className={smallBtnCls} aria-expanded={showOptions} aria-controls="lineage-generation" onClick={() => setShowOptions((open) => !open)}>계보 다시 만들기 옵션</button>
         <span className="rounded-md bg-sunken px-2 py-1 text-[11px] text-fg-muted">{lineage.source === 'openalex' ? 'OpenAlex' : '추출한 참고문헌'}</span>
         <ModelBadge by={result.data?.by ?? null} />
         {result.data?.updatedAt && <span className="text-[11px] text-fg-dim">{result.data.updatedAt.slice(0, 10)}</span>}
       </div>}
+      <div id="lineage-generation" hidden={!!lineage && !showOptions} className="space-y-2">
+        {result.data && (!lineage || showOptions) && <>
+          {!lineage && <p className="text-[13px] text-fg-muted">이 논문의 선행 연구와 후속 연구를 인용 데이터로 보여줍니다.</p>}
+          <AiUsageNotice profile="heavy" detail="인용 데이터 조회와 별도로, 계보 설명 생성에 AI를 사용합니다." />
+          <button className={primaryBtnCls} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : lineage ? '계보 다시 만들기' : generationFailed ? '다시 생성' : '계보 만들기'}</button>
+        </>}
+      </div>
       {generationError ? <p role="alert" className="text-[13px] text-danger">계보 생성 실패: {generationError}</p>
         : <JobBar job={job.job} onCancel={() => void job.cancel()} label="계보 생성 중…" />}
       <ResultLoadFeedback label="계보" loading={result.loading} error={result.error} reload={result.reload} />
       <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
-    </div>
-    {!lineage && result.data && !result.error && !job.running && <div className="p-6 text-[13px] text-fg-muted">
-      <p>이 논문이 기대고 있는 선행 연구와 이어간 후속 연구를 실제 인용 데이터로 그립니다.</p>
-      <button className={`${primaryBtnCls} mt-3`} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : generationFailed ? '다시 생성' : '계보 만들기'}</button>
-    </div>}
+    </header>
     {lineage && <div className={`flex flex-col gap-3 p-3 ${big || expanded ? 'min-h-0 flex-1' : ''}`}>
       <div className={expanded ? 'max-h-24 shrink-0 overflow-y-auto' : ''}><Markdown text={lineage.summary} /></div>
       <div className="shrink-0"><div className="mb-1 text-[12px] text-fg-muted">선행 연구 역할</div><ToggleChips items={roleLabels} active={active} onToggle={(item) => setActive((old) => { const next = new Set(old); if (next.has(item)) next.delete(item); else next.add(item); return next; })} /></div>

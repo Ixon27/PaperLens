@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { ANALYSIS_PARTS, type AnalysisPartModels, type AnalysisStatusDto } from '../../shared/analysis';
 import { computeCoverage } from '../../shared/coverage';
 import { FIELD_LABELS, isFieldId, resolveField, type FieldId } from '../../shared/fields';
@@ -13,6 +13,7 @@ import { SectionedMarkdown, type SectionNavigation } from '../components/Section
 import { useToast } from '../components/Toast';
 import { usePaper } from '../state/paper';
 import { useViewer } from '../state/viewer';
+import { useBackgroundResultView } from '../state/backgroundNotices';
 import { useArtifact } from '../state/useArtifact';
 import { useJob } from '../state/useJob';
 import './AnalysisPanel.css';
@@ -57,16 +58,24 @@ interface GenerationProps {
 
 export function AnalysisPanel({ blockedReason }: GenerationProps) {
   const { paper } = usePaper();
-  const { sidebarOpen, tab } = useViewer();
+  const { panelVisible, tab, resultFocus, takeResultFocus } = useViewer();
+  const visible = panelVisible && tab === 'analysis';
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const flow = useRef<HTMLDivElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (!visible || resultFocus?.tool !== 'analysis' || !heading.current) return;
+    heading.current.scrollIntoView({ block: 'start' });
+    heading.current.focus({ preventScroll: true });
+    takeResultFocus(resultFocus.nonce);
+  }, [visible, resultFocus, takeResultFocus]);
   return (
     <div key={paper.id} className="reader-analysis-panel">
       <div ref={setHost} className="reader-analysis-outline-host" />
       <div ref={setScroller} className="reader-analysis-scroll">
         <div ref={flow} className="mx-auto flex w-full max-w-[54rem] min-w-0 flex-col gap-4 p-4">
-          <DeepAnalysisCard blockedReason={blockedReason} navigation={{ host, scroller, flow, active: sidebarOpen && tab === 'analysis' }} />
+          <DeepAnalysisCard blockedReason={blockedReason} heading={heading} navigation={{ host, scroller, flow, active: visible }} />
           <AddonsCard blockedReason={blockedReason} />
         </div>
       </div>
@@ -74,9 +83,9 @@ export function AnalysisPanel({ blockedReason }: GenerationProps) {
   );
 }
 
-function DeepAnalysisCard({ blockedReason, navigation }: GenerationProps & { navigation: SectionNavigation }) {
+function DeepAnalysisCard({ blockedReason, heading, navigation }: GenerationProps & { heading: RefObject<HTMLHeadingElement>; navigation: SectionNavigation }) {
   const { paper, blocks, reloadPaper } = usePaper();
-  const { scrollToBlock, pdfMode, setPdfMode } = useViewer();
+  const { scrollToBlock, pdfMode, setPdfMode, compact } = useViewer();
   const toast = useToast();
   const path = `/api/papers/${encodeURIComponent(paper.id)}/analysis`;
   const [data, setData] = useState<AnalysisStatusDto>();
@@ -170,13 +179,13 @@ function DeepAnalysisCard({ blockedReason, navigation }: GenerationProps & { nav
   return (
     <section className="flex min-w-0 flex-col gap-3 rounded-2xl border border-line bg-canvas/60 p-3">
       <header className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 px-1">
-        <h3 className="text-[15px] font-semibold text-fg">본문 분석</h3>
+        <h3 ref={heading} tabIndex={-1} className="text-[15px] font-semibold text-fg">심층 분석</h3>
         {saved && (
           <span className={`text-[12px] ${legacyPartial ? 'text-warning' : 'text-fg-muted'}`}>
             {legacyPartial ? '저장된 일부 분석' : '저장된 분석'} · {savedCount}/{TOTAL} · {fmtDate(saved.updatedAt)}
           </span>
         )}
-        {content && <button type="button" className={`${smallBtnCls} ml-auto`} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>
+        {content && !compact && <button type="button" className={`${smallBtnCls} ml-auto`} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>
           {big ? 'PDF와 함께 보기' : '크게 읽기'}
         </button>}
       </header>
@@ -282,9 +291,29 @@ const ADDONS = [
 type AddonId = (typeof ADDONS)[number]['id'];
 
 function AddonsCard({ blockedReason }: GenerationProps) {
+  const { paper } = usePaper();
+  const { panelVisible, tab, resultFocus, takeResultFocus } = useViewer();
+  const visible = panelVisible && tab === 'analysis';
+  const [open, setOpen] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useBackgroundResultView({ kind: 'tool', tool: 'addons' }, visible && open, paper.id);
   const [visited, setVisited] = useState(false);
-  return <details className="rounded-2xl border border-line bg-canvas/60 p-3" onToggle={(e) => { if (e.currentTarget.open) setVisited(true); }}>
-    <summary className="cursor-pointer px-1 text-[15px] font-semibold text-fg">추가 분석</summary>
+  useLayoutEffect(() => {
+    if (!visible || resultFocus?.tool !== 'addons') return;
+    if (!open) {
+      setVisited(true);
+      setOpen(true);
+      return;
+    }
+    heading.current?.scrollIntoView({ block: 'start' });
+    heading.current?.focus({ preventScroll: true });
+    takeResultFocus(resultFocus.nonce);
+  }, [open, visible, resultFocus, takeResultFocus]);
+  return <details open={open} className="rounded-2xl border border-line bg-canvas/60 p-3" onToggle={(e) => {
+    setOpen(e.currentTarget.open);
+    if (e.currentTarget.open) setVisited(true);
+  }}>
+    <summary className="cursor-pointer px-1 text-fg"><h3 ref={heading} tabIndex={-1} className="inline text-[15px] font-semibold">추가 분석</h3></summary>
     {visited && <Addons blockedReason={blockedReason} />}
   </details>;
 }
