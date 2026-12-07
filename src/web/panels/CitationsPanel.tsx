@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
-import { smallBtnCls, smallPrimaryBtnCls } from '../components/Dialog';
-import { isCancelled, JobBar } from '../components/JobBar';
+import { smallBtnCls } from '../components/Dialog';
+import { ReferenceExtraction } from '../components/ReferenceExtraction';
 import { ModelBadge } from '../components/ModelBadge';
 import { LibraryButton, RefCard, useImportPaper, type RefEntryDto, type WorkSummaryDto } from '../pdf/CitationPopover';
 import { usePaper } from '../state/paper';
-import { useJob } from '../state/useJob';
 import type { MadeBy } from '../../shared/models';
-import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
+import { ResultLoadFeedback } from './ResultFeedback';
 import { useResultData } from './useResultData';
 
 type Source = 'related' | 'recentCiting' | 'topCiting' | 'topic';
@@ -157,29 +156,10 @@ function RelatedSection({ paperId }: { paperId: string }) {
 }
 
 function ReferencesSection({ paperId }: { paperId: string }) {
-  const [starting, setStarting] = useState(false);
-  const [generationError, setGenerationError] = useState<string | null>(null);
   const read = useCallback((signal: AbortSignal) =>
     api<{ entries: RefEntryDto[] | null; by: MadeBy | null }>(`/api/papers/${paperId}/references`, { signal }), [paperId]);
   const result = useResultData(read);
   const entries = result.data?.entries;
-  const job = useJob('references', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
-  const canGenerate = result.data !== undefined && !result.loading && result.error === null && job.loaded && !job.running && !starting;
-  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
-
-  const start = async () => {
-    if (!canGenerate) return;
-    setStarting(true);
-    setGenerationError(null);
-    try {
-      const r = await api<{ jobId: string }>(`/api/papers/${paperId}/references`, { method: 'POST' });
-      job.attach(r.jobId);
-    } catch (error) {
-      setGenerationError((error as Error).message);
-    } finally {
-      setStarting(false);
-    }
-  };
 
   return (
     <div className="mb-6">
@@ -189,15 +169,10 @@ function ReferencesSection({ paperId }: { paperId: string }) {
           <ModelBadge by={result.data?.by ?? null} />
         </span>
       </div>
-      {(entries === null || generationFailed) && !job.running && (
-        <button className={`mb-2 ${smallPrimaryBtnCls}`} disabled={!canGenerate} onClick={() => void start()}>
-          {starting ? '요청 중…' : generationFailed ? '다시 생성' : '참고문헌 추출'}
-        </button>
+      {entries === null && (
+        <ReferenceExtraction paperId={paperId} reload={result.reload} reading={result.loading || result.error !== null} />
       )}
-      {generationError ? <p role="alert" className="text-[13px] text-danger">참고문헌 추출 실패: {generationError}</p>
-        : <JobBar job={job.job} onCancel={() => void job.cancel()} label="참고문헌 추출 중…" />}
       <ResultLoadFeedback label="참고문헌" loading={result.loading} error={result.error} reload={result.reload} />
-      <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
       {entries && entries.length === 0 && <div className="text-[12px] text-fg-dim">추출된 참고문헌이 없습니다</div>}
       {entries && entries.length > 0 && (
         <div className="flex flex-col gap-1.5">

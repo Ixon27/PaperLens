@@ -1,4 +1,4 @@
-<!-- paper-reader 토론·설명 카드 요청서. SYSTEM 뒤에 논문 본문(paperSystem)이 붙는다. 치환자: {context} {quote} {page} {question} {quote_block}; 설명 카드(CARD_*): {heading} {text} {kind} {label} {caption} {mentions} {image_note} -->
+<!-- paper-reader 토론·설명 카드 요청서. 토론의 SYSTEM 뒤에는 논문 본문(paperSystem)이 붙고, 첫 카드 설명은 CARD_*의 원문 범위만 쓴다. 치환자: {context} {quote} {page} {question} {quote_block}; 설명 카드(CARD_*): {heading} {text} {kind} {label} {caption} {mentions} {image_note} -->
 
 ## === SYSTEM ===
 너는 이 논문을 같이 읽는 연구 동료다. 읽는 사람: {context}

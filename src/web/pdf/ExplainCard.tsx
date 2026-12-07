@@ -1,10 +1,10 @@
 import { ChartScatter, GripVertical, MessageCircleMore, Minimize2, Sparkles, Trash2 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { api } from '../api';
 import { ChatBubble } from '../components/ChatBubbles';
 import { ChatComposer } from '../components/ChatComposer';
 import { ChatModelPicker } from '../components/ChatModelPicker';
-import { smallBtnCls, smallIconBtnCls, solidDangerBtnCls } from '../components/Dialog';
+import { Dialog, primaryBtnCls, smallBtnCls, smallIconBtnCls, solidDangerBtnCls } from '../components/Dialog';
 import { Spinner } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
 import { formatMadeBy } from '../components/ModelBadge';
@@ -14,7 +14,7 @@ import { useThreadChat } from '../state/useThreadChat';
 import { useViewer } from '../state/viewer';
 import type { ExplanationDto, ThreadDto } from '../types';
 import type { ModelSpec } from '../../shared/models';
-import { anchorId } from '../../shared/explain';
+import { anchorId, type ExplainAnchor } from '../../shared/explain';
 
 export interface CardSize {
   w: number;
@@ -26,6 +26,34 @@ const SKIP_CONFIRM_KEY = 'pr.explain.skipDeleteConfirm';
 const WRITING = '설명 작성 중…';
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+export function ExplainConsent({ anchor, withImage, onClose, onConfirm }: {
+  anchor: ExplainAnchor;
+  withImage: boolean;
+  onClose(): void;
+  onConfirm(): void;
+}) {
+  const subject = anchor.type === 'figure' ? '그림' : '표';
+  return (
+    <Dialog title={anchor.type === 'section' ? '이 섹션을 AI로 설명할까요?' : `이 ${subject}${anchor.type === 'figure' ? '을' : '를'} AI로 설명할까요?`}
+      width={420} onClose={onClose}
+      footer={(close) => (
+        <>
+          <button type="button" className={smallBtnCls} data-dialog-autofocus onClick={close}>취소</button>
+          <button type="button" className={primaryBtnCls} onClick={onConfirm}>AI로 설명 생성</button>
+        </>
+      )}
+    >
+      <p className="text-[13px] leading-relaxed text-fg">
+        {anchor.type === 'section'
+          ? '이 섹션의 제목과 본문 일부(최대 8,000자)를 AI에 보냅니다.'
+          : `이 ${subject}의 캡션과 본문에서 ${subject}${anchor.type === 'figure' ? '을' : '를'} 언급한 최대 세 곳의 텍스트를 AI에 보냅니다.`}
+        {' '}{withImage ? `PDF ${anchor.page}쪽 전체 이미지도 보냅니다.` : '이미지는 보내지 않습니다.'}
+      </p>
+      <p className="mt-2 text-[12px] text-fg-muted">읽기 맞춤의 ‘나에 대해’ 설정도 함께 보냅니다.</p>
+    </Dialog>
+  );
+}
 
 /** A floating AI explanation of one figure, table or section, with follow-up chat. */
 export function ExplainCard({
@@ -40,7 +68,8 @@ export function ExplainCard({
   onDeleted,
   onThread,
   onBusyChange,
-  autoStartImage,
+  takeStartImage,
+  hasPageImage,
   captureImage,
 }: {
   explanation: ExplanationDto;
@@ -58,45 +87,58 @@ export function ExplainCard({
   /** `answered`: sent after a saved answer (the marker turns accent). */
   onThread(t: ThreadDto, answered: boolean): void;
   onBusyChange(busy: boolean): void;
-  /** Set for a just-created card: write its explanation on mount, with this page image (null: none). */
-  autoStartImage: string | null | undefined;
+  /** Consume the scope approved at the marker (null: no image, undefined: no approval). */
+  takeStartImage(id: string): string | null | undefined;
+  hasPageImage(): boolean;
   captureImage(): string | null;
 }) {
   const { jumpToPage, openFigure } = useViewer();
   const toast = useToast();
   const id = explanation.id;
   const chat = useThreadChat((t) => onThread(t, true));
-  const { items, busy } = chat;
+  const { items, busy, clear, load, loadError, send } = chat;
   const [loaded, setLoaded] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [live, setLive] = useState<CardSize | null>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; x: number; y: number; left: number; top: number } | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [retryConsent, setRetryConsent] = useState<{ withImage: boolean } | null>(null);
   const [dontAsk, setDontAsk] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(false);
-  const startedRef = useRef(false);
+  const writing = useRef(false);
   const busyRef = useRef(onBusyChange);
   busyRef.current = onBusyChange;
 
   useEffect(() => busyRef.current(busy), [busy]);
 
   useEffect(() => {
-    let alive = true;
-    chat
-      .load(id)
-      .catch((e: unknown) => alive && toast((e as Error).message, { tone: 'error' }))
-      .finally(() => alive && setLoaded(true));
-    return () => {
-      alive = false;
-    };
-  }, [id, chat.load, toast]);
+    let current = true;
+    void load(id).then(() => {
+      if (current) setLoaded(true);
+    }, () => { /* The chat hook exposes the load error. */ });
+    return () => { current = false; };
+  }, [id, load, loadAttempt]);
 
   // The server drops earlier attempts that never got an answer; mirror that before writing again.
-  const writeCard = (image: string | null) => {
-    chat.clear();
-    void chat.send(id, { action: 'card', imageDataUrl: image ?? undefined });
+  const writeCard = useCallback((image: string | null) => {
+    if (writing.current) return;
+    writing.current = true;
+    clear();
+    void send(id, { action: 'card', imageDataUrl: image ?? undefined }).finally(() => { writing.current = false; });
+  }, [id, clear, send]);
+
+  const retryCard = () => {
+    if (!retryConsent || writing.current) return;
+    const image = retryConsent.withImage ? captureImage() : null;
+    if (retryConsent.withImage && !image) {
+      setRetryConsent({ withImage: false });
+      return;
+    }
+    setRetryConsent(null);
+    writeCard(image);
   };
 
   const answerIdx = items.findIndex((m) => m.role === 'assistant');
@@ -106,10 +148,10 @@ export function ExplainCard({
 
   // Before paint, so a new card never flashes its failure state.
   useLayoutEffect(() => {
-    if (!loaded || startedRef.current || autoStartImage === undefined) return;
-    startedRef.current = true;
-    if (!saved) writeCard(autoStartImage);
-  }, [loaded]);
+    if (!loaded || loadError) return;
+    const image = takeStartImage(id);
+    if (image !== undefined && !saved) writeCard(image);
+  }, [loaded, loadError, id, saved, takeStartImage, writeCard]);
 
   // A minimized card remains mounted for streaming, but its temporary placement does not.
   useLayoutEffect(() => {
@@ -242,7 +284,7 @@ export function ExplainCard({
     grip.addEventListener('pointercancel', up);
   };
 
-  const failed = loaded && !busy && !saved;
+  const failed = loaded && !loadError && !busy && !saved;
   const followUps = answerIdx >= 0 ? items.slice(answerIdx + 1) : [];
   const width = Math.min(shown.w, maxWidth);
   const leftEdge = viewport.scrollLeft + 8;
@@ -261,7 +303,7 @@ export function ExplainCard({
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
-        if (e.key !== 'Escape') return;
+        if (e.key !== 'Escape' || !e.currentTarget.contains(e.target as Node)) return;
         e.stopPropagation();
         if (confirming) setConfirming(false);
         else onMinimize();
@@ -311,6 +353,10 @@ export function ExplainCard({
         </div>
       )}
 
+      {retryConsent && (
+        <ExplainConsent anchor={explanation.anchor} withImage={retryConsent.withImage} onClose={() => setRetryConsent(null)} onConfirm={retryCard} />
+      )}
+
       <div
         ref={bodyRef}
         className="pr-explain-body min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 [overflow-wrap:anywhere]"
@@ -319,7 +365,15 @@ export function ExplainCard({
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
         }}
       >
-        {!loaded ? (
+        {loadError ? (
+          <div className="flex flex-col items-start gap-2 text-[13px]">
+            <p role="alert" className="text-danger">설명 불러오기 실패: {loadError}</p>
+            <button type="button" className={smallBtnCls} onClick={() => {
+              setLoaded(false);
+              setLoadAttempt((attempt) => attempt + 1);
+            }}>다시 불러오기</button>
+          </div>
+        ) : !loaded ? (
           <Spinner text="불러오는 중…" />
         ) : (
           <>
@@ -350,7 +404,7 @@ export function ExplainCard({
               <div className="flex flex-col items-start gap-2 text-[13px]">
                 {answer?.error && <p className="text-danger">{answer.error}</p>}
                 <p className="text-fg-muted">설명을 만들지 못했습니다</p>
-                <button className={smallBtnCls} onClick={() => writeCard(captureImage())}>
+                <button type="button" className={smallBtnCls} onClick={() => setRetryConsent({ withImage: hasPageImage() })}>
                   다시 시도
                 </button>
               </div>

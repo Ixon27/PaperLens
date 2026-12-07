@@ -44,6 +44,7 @@ interface MessageRow {
   created_at: string;
 }
 
+const activeCards = new Set<string>();
 const TRANSCRIPT_MESSAGES = 12;
 const TRANSCRIPT_CHARS = 2000;
 const ACTION_LABEL: Record<Exclude<Action, 'ask'>, string> = { explain: '설명 요청', figure: '그림 설명 요청', card: '설명 요청' };
@@ -114,7 +115,13 @@ threads.get('/papers/:id/threads', (c) => {
 
 function cardPrompt(P: Record<string, string>, a: ExplainAnchor, r: ResolvedAnchor, hasImage: boolean): string {
   if (a.type === 'section') {
-    const text = [r.block.text, ...r.body.map((b) => b.text)].join('\n\n').slice(0, 8000);
+    let text = '';
+    for (const b of r.body) {
+      const prefix = `${text ? '\n\n' : ''}[p.${b.page}]\n`;
+      const remaining = 8000 - text.length - prefix.length;
+      if (remaining <= 0) break;
+      text += prefix + b.text.slice(0, remaining);
+    }
     return fill(P.CARD_SECTION, { page: a.page, heading: r.block.text, text });
   }
   const label = r.label!;
@@ -241,6 +248,8 @@ threads.post('/threads/:tid/ask', async (c) => {
   if (action === 'card') {
     const anchor = thread.kind === 'explain' && thread.anchor ? parseAnchor(JSON.parse(thread.anchor)) : null;
     if (!anchor) throw new HttpError(400, '설명 카드가 아닌 대화입니다');
+    if (anchor.type === 'section' && dataUrl) throw new HttpError(400, '섹션 설명에는 페이지 이미지를 첨부하지 않습니다');
+    if (activeCards.has(thread.id)) throw new HttpError(409, '이 설명을 작성 중입니다');
     if (history.some((m) => m.role === 'assistant')) throw new HttpError(400, '이미 설명이 있습니다');
     card = { anchor, resolved: resolveAnchor(paper.id, anchor) };
     // Earlier attempts that never got an answer: the card starts over.
@@ -255,6 +264,7 @@ threads.post('/threads/:tid/ask', async (c) => {
     'INSERT INTO messages(id,thread_id,role,action,content,quote,page,image_file,engine,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
   ).run(msgId, thread.id, 'user', action, content, card ? card.resolved.block.text.slice(0, 300) : quote, card ? card.anchor.page : page, imageFile, null, now());
   const userMsg = getMessage(msgId)!;
+  if (card) activeCards.add(thread.id);
 
   return streamSSE(c, async (stream) => {
     const out = sseWriter(stream);
@@ -264,7 +274,8 @@ threads.post('/threads/:tid/ask', async (c) => {
     try {
       const P = loadPrompt('chat');
       const settings = getSettings();
-      const system = fill(P.SYSTEM, { context: settings.readerContext }) + '\n\n' + paperSystem(paper);
+      const grounding = card ? fieldGuide(resolveField(paper.field, paper.field_suggested)) : paperSystem(paper);
+      const system = fill(P.SYSTEM, { context: settings.readerContext }) + '\n\n' + grounding;
       const pageStr = page ? String(page) : '?';
       const section = card
         ? cardPrompt(P, card.anchor, card.resolved, imageFile !== null)
@@ -299,6 +310,8 @@ threads.post('/threads/:tid/ask', async (c) => {
       out.send('done', { message: messageDto(getMessage(aid)!), thread: threadDto(getThread(thread.id)!) });
     } catch (e) {
       out.send('error', { message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (card) activeCards.delete(thread.id);
     }
     await out.flush();
   });

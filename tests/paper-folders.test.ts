@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import { rmSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { copyFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Hono } from 'hono';
 import type * as OpenAlex from '../src/server/services/openalex';
 import type { WorkMeta } from '../src/server/services/crossref';
@@ -26,7 +26,7 @@ vi.mock('../src/server/services/openalex', async (original) => ({
 }));
 
 import { PATHS } from '../src/server/config';
-import { db, getPaper, migratePaperFolders } from '../src/server/db';
+import { db, getPaper, migratePaperFolders, refreshFts } from '../src/server/db';
 import { HttpError } from '../src/server/http-error';
 import { startJob, type JobCtx } from '../src/server/jobs';
 import { extractBlocks } from '../src/server/pdf/extract';
@@ -162,18 +162,35 @@ describe('folder import contract', () => {
     expect(getPaper('a')?.folder_id).toBe(folder.id);
   });
 
-  it('records an explicit library preview without changing folder or reading status', async () => {
+  it('keeps recent list and search order stable during PDF previews and only moves a paper when entering the reader', async () => {
     const folder = await create('Archive');
-    await move(['a'], folder.id);
+    await move(['a', 'b'], folder.id);
+    db.prepare("UPDATE papers SET last_opened_at='2026-01-01' WHERE id='b'").run();
+    db.prepare("UPDATE papers SET pdf_file='a.pdf', page_count=4 WHERE id='a'").run();
+    copyFileSync(new URL('./fixtures/reading-position.pdf', import.meta.url), join(PATHS.pdfs, 'a.pdf'));
+    refreshFts('a');
+    refreshFts('b');
     const before = getPaper('a')!;
-    expect((await app.request('/api/papers/a/opened', { method: 'POST' })).status).toBe(200);
-    expect(getPaper('a')).toMatchObject({
-      folder_id: folder.id,
-      read_status: before.read_status,
-      updated_at: before.updated_at,
-      last_opened_at: expect.any(String),
-    });
-    expect((await app.request('/api/papers/missing/opened', { method: 'POST' })).status).toBe(404);
+    const recent = async (search = '') => (await (await app.request(`/api/papers${search}`)).json())
+      .map(({ id }: { id: string }) => id);
+    expect(await recent()).toEqual(['b', 'a']);
+    expect(await recent('?q=paper')).toEqual(['b', 'a']);
+
+    expect((await app.request('/api/papers/a/pdf')).status).toBe(200);
+    expect(await (await request('/papers/a/reading-position', 'PUT', { page: 3 })).json()).toEqual({ page: 3 });
+    expect(await (await app.request('/api/papers/a')).json()).toMatchObject({ lastOpenedAt: null, lastReadPage: 3 });
+    expect(await recent()).toEqual(['b', 'a']);
+    expect(await recent('?q=paper')).toEqual(['b', 'a']);
+
+    const opened = await app.request('/api/papers/a/reading-session', { method: 'POST' });
+    expect(opened.status).toBe(200);
+    const { lastOpenedAt } = await opened.json();
+    expect(typeof lastOpenedAt).toBe('string');
+    expect(await (await app.request('/api/papers/a')).json()).toMatchObject({ id: 'a', folderId: folder.id, lastReadPage: 3, lastOpenedAt });
+    expect(await recent()).toEqual(['a', 'b']);
+    expect(await recent('?q=paper')).toEqual(['a', 'b']);
+    expect(getPaper('a')).toMatchObject({ folder_id: folder.id, read_status: before.read_status, updated_at: before.updated_at });
+    expect((await app.request('/api/papers/missing/reading-session', { method: 'POST' })).status).toBe(404);
   });
 
   it('undoes only still-current duplicate moves in a mixed PDF batch and preserves newer metadata', async () => {

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { PdfHighlighter, PdfLoader, type Highlight, type PdfHighlighterUtils, type PdfScaleValue } from 'react-pdf-highlighter-extended';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { PdfHighlighter, type Highlight, type PdfHighlighterUtils, type PdfScaleValue } from 'react-pdf-highlighter-extended';
 import { ChevronLeft, ChevronRight, Minus, Plus, Scan } from 'lucide-react';
 import type { PDFViewer } from 'pdfjs-dist/types/web/pdf_viewer';
 import { PAREN_CITATION_FIELDS, resolveField } from '../../shared/fields';
@@ -15,6 +14,7 @@ import { detectBareNumber, detectCitation, type CiteHit } from './citation';
 import { CitationPopover, type PopoverPos } from './CitationPopover';
 import { ExplainLayer } from './ExplainLayer';
 import { hitTest, rangesFor, showSync } from './syncHighlight';
+import { usePdfDocument } from './usePdfDocument';
 import { ALT_KEY } from '../labels';
 import './reading.css';
 
@@ -172,6 +172,7 @@ function SyncHoverBridge({ paneRef, enabled }: { paneRef: RefObject<HTMLDivEleme
 
 export function PdfPane() {
   const { paper, highlights, updateHighlight } = usePaper();
+  const pdf = usePdfDocument(paper.id);
   const viewer = useViewer();
   const { utilsRef, currentPage, numPages, setCurrentPage, setNumPages, jumpToPage, showTranslation } = viewer;
   const paneRef = useRef<HTMLDivElement>(null);
@@ -221,7 +222,7 @@ export function PdfPane() {
   // Capture phase: a citation that is also a pdf.js internal link must open the popover instead of jumping.
   const onPaneClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (areaMode || !window.getSelection()?.isCollapsed) return;
-    if (e.target instanceof Element && e.target.closest('.PdfHighlighter__tip-container')) return;
+    if (e.target instanceof Element && e.target.closest('.PdfHighlighter__tip-container, .pr-tip, [aria-haspopup="dialog"], dialog')) return;
     const hit = citationAtClick(e, PAREN_CITATION_FIELDS.has(resolveField(paper.field, paper.fieldSuggested)));
     if (!hit) return;
     e.preventDefault();
@@ -395,16 +396,11 @@ export function PdfPane() {
       </div>
       <div ref={paneRef} className="pdf-pane relative min-h-0 flex-1" onClickCapture={onPaneClick}>
         <SyncHoverBridge paneRef={paneRef} enabled={showTranslation} />
-        <PdfLoader
-          document={`/api/papers/${paper.id}/pdf`}
-          workerSrc={workerUrl}
-          beforeLoad={() => <div className="p-6 text-[13px] text-fg-muted">PDF 불러오는 중…</div>}
-          errorMessage={(e) => <div className="p-6 text-[13px] text-danger">PDF를 열지 못했습니다: {e.message}</div>}
-          onError={(e) => console.error(e)}
-        >
-          {(pdfDocument) => (
+        {pdf instanceof Error
+          ? <div role="alert" className="p-6 text-[13px] text-danger">PDF를 열지 못했습니다: {pdf.message}</div>
+          : pdf ? (
             <PdfHighlighter
-              pdfDocument={pdfDocument}
+              pdfDocument={pdf}
               highlights={libHighlights}
               enableAreaSelection={enableAreaSelection}
               selectionTip={selectionTip}
@@ -414,8 +410,7 @@ export function PdfPane() {
             >
               {container}
             </PdfHighlighter>
-          )}
-        </PdfLoader>
+          ) : <div role="status" className="p-6 text-[13px] text-fg-muted">PDF 불러오는 중…</div>}
         {cite && <CitationPopover paperId={paper.id} hit={cite.hit} pos={cite.pos} onClose={closeCite} />}
         {explain && <ExplainLayer viewer={explain.viewer} host={explain.host} />}
       </div>

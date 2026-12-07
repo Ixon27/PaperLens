@@ -7,7 +7,7 @@ import { useToast } from '../components/Toast';
 import { usePaper } from '../state/paper';
 import type { BlockDto, ExplanationDto, ThreadDto } from '../types';
 import { anchorId, anchorOf, type ExplainAnchor } from '../../shared/explain';
-import { CARD_MIN, ExplainCard, type CardSize } from './ExplainCard';
+import { CARD_MIN, ExplainCard, ExplainConsent, type CardSize } from './ExplainCard';
 
 interface PageView {
   div: HTMLDivElement;
@@ -15,6 +15,11 @@ interface PageView {
 }
 
 const pageView = (viewer: PDFViewer, page: number) => viewer.getPageView(page - 1) as PageView | undefined;
+
+const hasPageImage = (viewer: PDFViewer, anchor: ExplainAnchor) => {
+  const canvas = anchor.type === 'section' ? null : pageView(viewer, anchor.page)?.canvas;
+  return Boolean(canvas?.width && canvas.height);
+};
 
 const SIZE_KEY = 'pr.explainCard.size';
 const DEFAULT_SIZE: CardSize = { w: 420, h: 460 };
@@ -35,7 +40,7 @@ function readSize(): CardSize {
 /** The drawn page as a PNG data URL (at most 1600 px on its long side), or null before it is drawn. */
 function capturePage(viewer: PDFViewer, page: number): string | null {
   const canvas = pageView(viewer, page)?.canvas;
-  if (!canvas || !canvas.width) return null;
+  if (!canvas?.width || !canvas.height) return null;
   const r = Math.min(1, 1600 / Math.max(canvas.width, canvas.height));
   const out = document.createElement('canvas');
   out.width = Math.round(canvas.width * r);
@@ -67,13 +72,21 @@ const MARKER_LABEL: Record<ExplainAnchor['type'], string> = { section: '이 섹�
  */
 export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLElement }) {
   const { paper, blocks } = usePaper();
+  return <PaperExplainLayer key={paper.id} paperId={paper.id} blocks={blocks} viewer={viewer} host={host} />;
+}
+
+function PaperExplainLayer({ paperId, blocks, viewer, host }: { paperId: string; blocks: BlockDto[] | null; viewer: PDFViewer; host: HTMLElement }) {
   const toast = useToast();
   /** By anchorId. */
   const [explanations, setExplanations] = useState<Map<string, ExplanationDto>>(() => new Map());
+  const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [consent, setConsent] = useState<{ marker: Marker; withImage: boolean } | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   /** Cards opened this session; minimized ones stay mounted (hidden) so an answer keeps streaming. */
   const [mounted, setMounted] = useState<string[]>([]);
   const [creating, setCreating] = useState<Set<string>>(() => new Set());
+  const creatingNow = useRef(new Map<string, AbortController>());
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
   const [size, setSize] = useState(readSize);
   const [tick, setTick] = useState(0);
@@ -94,14 +107,23 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
   }, [blocks]);
 
   useEffect(() => {
-    let alive = true;
-    api<ExplanationDto[]>(`/api/papers/${paper.id}/explanations`)
-      .then((list) => alive && setExplanations(new Map(list.map((e) => [anchorId(e.anchor), e]))))
-      .catch((e: unknown) => alive && toast((e as Error).message, { tone: 'error' }));
-    return () => {
-      alive = false;
-    };
-  }, [paper.id, toast]);
+    const controller = new AbortController();
+    api<ExplanationDto[]>(`/api/papers/${paperId}/explanations`, { signal: controller.signal }).then((list) => {
+      if (controller.signal.aborted) return;
+      setExplanations(new Map(list.map((e) => [anchorId(e.anchor), e])));
+      setListState('ready');
+    }, (error: Error) => {
+      if (controller.signal.aborted) return;
+      setListState('error');
+      toast(error.message, { tone: 'error' });
+    });
+    return () => controller.abort();
+  }, [paperId, loadAttempt, toast]);
+
+  useEffect(() => () => {
+    for (const controller of creatingNow.current.values()) controller.abort();
+    creatingNow.current.clear();
+  }, []);
 
   // Page boxes move when pages appear, on zoom or rotation, and when the pane resizes.
   useEffect(() => {
@@ -183,26 +205,51 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
     return () => pane.removeEventListener('scroll', onScroll);
   }, [openId, viewer]);
 
-  const open = async (m: Marker) => {
+  const open = (m: Marker) => {
+    if (listState === 'error') {
+      setListState('loading');
+      setLoadAttempt((attempt) => attempt + 1);
+      return;
+    }
+    if (listState !== 'ready' || creatingNow.current.has(m.id)) return;
     requestedMarker.current = m.id;
     const existing = explanations.get(m.id);
-    if (existing) {
+    if (existing && (existing.answered || mounted.includes(existing.id))) {
       if (openId === existing.id) close(existing.id);
       else show(existing.id, m.id);
       return;
     }
-    if (creating.has(m.id)) return;
-    const image = m.anchor.type === 'section' ? null : capturePage(viewer, m.anchor.page);
+    setConsent({ marker: m, withImage: hasPageImage(viewer, m.anchor) });
+  };
+
+  const approve = async () => {
+    if (!consent) return;
+    const { marker: m, withImage } = consent;
+    if (creatingNow.current.has(m.id)) return;
+    const image = withImage ? capturePage(viewer, m.anchor.page) : null;
+    if (withImage && !image) {
+      setConsent({ marker: m, withImage: false });
+      return;
+    }
+    setConsent(null);
+    const controller = new AbortController();
+    creatingNow.current.set(m.id, controller);
     setCreating((s) => new Set(s).add(m.id));
     try {
-      const e = await api<ExplanationDto>(`/api/papers/${paper.id}/explanations`, { method: 'POST', json: { anchor: m.anchor } });
+      const existing = explanations.get(m.id);
+      const e = existing ?? await api<ExplanationDto>(`/api/papers/${paperId}/explanations`, {
+        method: 'POST', json: { anchor: m.anchor }, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       if (!e.answered) autoStart.current.set(e.id, image);
-      setExplanations((map) => new Map(map).set(anchorId(e.anchor), e));
+      if (e !== existing) setExplanations((map) => new Map(map).set(anchorId(e.anchor), e));
       if (requestedMarker.current === m.id) show(e.id, m.id);
+      else if (!e.answered) setMounted((list) => list.includes(e.id) ? list : [...list, e.id]);
     } catch (err) {
-      toast((err as Error).message, { tone: 'error' });
+      if (!controller.signal.aborted) toast((err as Error).message, { tone: 'error' });
     } finally {
-      setCreating((s) => {
+      creatingNow.current.delete(m.id);
+      if (!controller.signal.aborted) setCreating((s) => {
         const next = new Set(s);
         next.delete(m.id);
         return next;
@@ -210,8 +257,13 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
     }
   };
 
+  const takeStartImage = useCallback((id: string) => {
+    const image = autoStart.current.get(id);
+    autoStart.current.delete(id);
+    return image;
+  }, []);
+
   const onThread = useCallback((t: ThreadDto, answered: boolean) => {
-    if (answered) autoStart.current.delete(t.id);
     setExplanations((map) => {
       for (const [key, e] of map) {
         if (e.id === t.id) return new Map(map).set(key, { ...e, ...t, answered: e.answered || answered });
@@ -277,7 +329,7 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
         if (!spot) return null;
         const e = explanations.get(m.id);
         const spinning = creating.has(m.id) || (e !== undefined && busy.has(e.id));
-        const label = e?.answered ? '설명 열기' : MARKER_LABEL[m.anchor.type];
+        const label = listState === 'error' ? '설명 다시 불러오기' : e?.answered ? '설명 열기' : MARKER_LABEL[m.anchor.type];
         return (
           <button
             key={m.id}
@@ -290,12 +342,14 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
             }`}
             style={{ left: spot.left, top: spot.top }}
             aria-label={label}
-            aria-expanded={e !== undefined && openId === e.id}
+            disabled={listState === 'loading' || creating.has(m.id)}
+            aria-haspopup="dialog"
+            aria-expanded={consent?.marker.id === m.id || (e !== undefined && openId === e.id)}
             aria-controls={e && mounted.includes(e.id) ? `pdf-explanation-${e.id}` : undefined}
             title={label}
             onClick={(event) => {
               event.currentTarget.focus({ preventScroll: true });
-              void open(m);
+              open(m);
             }}
           >
             {spinning ? (
@@ -306,6 +360,9 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
           </button>
         );
       })}
+      {consent && (
+        <ExplainConsent anchor={consent.marker.anchor} withImage={consent.withImage} onClose={() => setConsent(null)} onConfirm={() => void approve()} />
+      )}
       {mounted.map((id) => {
         const e = byId.get(id);
         const box = e && cardBox(e);
@@ -324,7 +381,8 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
             onDeleted={onDeleted}
             onThread={onThread}
             onBusyChange={(on) => setCardBusy(id, on)}
-            autoStartImage={autoStart.current.get(id)}
+            takeStartImage={takeStartImage}
+            hasPageImage={() => hasPageImage(viewer, e.anchor)}
             captureImage={() => (e.anchor.type === 'section' ? null : capturePage(viewer, e.anchor.page))}
           />
         );

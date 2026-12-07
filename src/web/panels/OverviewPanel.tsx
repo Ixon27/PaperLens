@@ -43,10 +43,6 @@ function readOpen(): OpenState {
   return out;
 }
 
-/** Papers whose summary / core terms were started automatically in this app session (never twice). */
-const autoSummaryStarted = new Set<string>();
-const autoKeywordsStarted = new Set<string>();
-
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /** Summary and optional reading tools share a scroll; the question box stays pinned below. */
@@ -107,7 +103,7 @@ export function OverviewPanel() {
           <summary className="w-fit cursor-pointer rounded px-1 py-1">AI 사용 안내</summary>
           <AiUsageNotice
             profile="quick"
-            detail="여기에 표시된 설정은 새로 실행할 때 적용됩니다. 분야가 확인된 논문은 이 패널에서 저장된 요약·핵심 용어가 없을 때 각각 자동으로 생성합니다. 토론에서 모델을 따로 선택하면 해당 토론에는 그 설정을 사용합니다. 저장된 결과의 모델 정보는 각 결과에 표시됩니다."
+            detail="요약과 핵심 용어는 각각 AI 버튼을 눌렀을 때만 생성하며, 작업마다 기본 1회 요청합니다. 저장된 결과를 보거나 분야를 확인할 때는 생성하지 않습니다. 토론에서 모델을 따로 선택하면 그 토론에만 적용됩니다. 저장된 요약에는 생성에 사용한 모델이 표시됩니다."
           />
         </details>
       </div>
@@ -211,7 +207,6 @@ function useOverviewGeneration(kind: 'summary' | 'keywords', reload: () => Promi
   const start = useCallback(async () => {
     if (posting.current) return;
     posting.current = true;
-    (kind === 'summary' ? autoSummaryStarted : autoKeywordsStarted).add(paper.id);
     setStarting(true);
     setStartError(null);
     try {
@@ -242,12 +237,12 @@ function GenerationNotice({ label, generation }: {
       {starting && <Spinner text={`${label} 생성 준비 중…`} />}
       {h.running && <JobBar job={h.job} onCancel={() => void h.cancel()} />}
       {failure && (
-        <RetryNotice onRetry={() => void start()} label="생성 다시 시도" disabled={!h.loaded}>{label}: {failure}</RetryNotice>
+        <RetryNotice onRetry={() => void start()} label="AI 생성 다시 시도" disabled={!h.loaded}>{label}: {failure}</RetryNotice>
       )}
       {!starting && !failure && cancelled && (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <span className="min-w-0 flex-1">{label} 생성을 멈췄습니다.</span>
-          <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>다시 만들기</button>
+          <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>AI로 다시 만들기</button>
         </div>
       )}
     </>
@@ -342,14 +337,6 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
   const generation = useOverviewGeneration('keywords', reload);
   const { h: kw, start, startError, starting } = generation;
 
-  // The first time a paper without AI-picked terms shows here, pick them.
-  useEffect(() => {
-    if (paper.field === null || termsLoading || termsError || termLoad.current) return;
-    if (terms === null || terms.some((t) => t.source === 'auto') || !kw.loaded || kw.running || kw.job?.status === 'error') return;
-    if (autoKeywordsStarted.has(paper.id)) return;
-    void start();
-  }, [terms, termsLoading, termsError, kw.loaded, kw.running, kw.job?.status, paper.id, paper.field, start]);
-
   // 키워드 사전에서 보기 (TermCard).
   useEffect(() => {
     if (keywordsFocus === focusSeen.current) return;
@@ -406,8 +393,9 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
   };
 
   const copyAll = () => copy((terms ?? []).map((t) => `${t.term}${t.ko && t.ko !== t.term ? ` (${t.ko})` : ''}: ${t.definition}`).join('\n'));
+  const hasCoreTerms = terms?.some((t) => t.source === 'auto');
   const regenerate = () => {
-    if (confirm('핵심 용어를 다시 만들까요? 직접 찾은 용어는 그대로 둡니다.')) void start();
+    if (confirm('AI로 핵심 용어를 다시 만들까요? 직접 찾은 용어는 그대로 둡니다.')) void start();
   };
   const generating = starting || kw.running;
   const showGeneration = generating || !!kw.loadError || !!startError || kw.job?.status === 'error';
@@ -430,16 +418,20 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
           <button className={smallIconBtnCls} aria-label="키워드 사전 복사" title="복사" disabled={!terms?.length} onClick={copyAll}>
             <Copy size={14} />
           </button>
-          <button className={smallIconBtnCls} aria-label="핵심 용어 다시 만들기" title="핵심 용어 다시 만들기" disabled={generating || !kw.loaded} onClick={regenerate}>
-            <RotateCw size={14} />
-          </button>
+          {hasCoreTerms ? (
+            <button className={smallIconBtnCls} aria-label="AI로 핵심 용어 다시 만들기" title="AI로 핵심 용어 다시 만들기" disabled={generating || !kw.loaded} onClick={regenerate}>
+              <RotateCw size={14} />
+            </button>
+          ) : terms !== null && !termsLoading && !termsError && !showGeneration && (
+            <button className={smallBtnCls} disabled={!kw.loaded} onClick={() => void start()}>AI로 핵심 용어 만들기</button>
+          )}
         </>
       }
     >
       {termsLoading && terms === null && !showGeneration && <Spinner text="용어를 불러오는 중…" />}
       {terms !== null && !terms.length && !termsLoading && !termsError && !showGeneration && (
         <p className="text-[12.5px] leading-relaxed text-fg-muted">
-          {paper.field === null ? '분야를 확인하면 핵심 용어를 자동으로 만듭니다.' : "PDF나 번역에서 용어를 드래그한 뒤 '용어'를 누르면 여기에 모입니다."}
+          PDF나 번역에서 용어를 드래그한 뒤 ‘용어’를 누르면 여기에 모입니다.
         </p>
       )}
       {!!terms?.length && (
@@ -536,20 +528,13 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
   const generation = useOverviewGeneration('summary', load);
   const { h, start, startError, starting } = generation;
 
-  // The first time this panel shows a paper without a summary, make one.
-  useEffect(() => {
-    if (paper.field === null || error) return;
-    if (artifact !== null || !h.loaded || h.running || h.job?.status === 'error' || autoSummaryStarted.has(paper.id)) return;
-    void start();
-  }, [artifact, error, h.loaded, h.running, h.job?.status, paper.id, paper.field, start]);
-
-  const source = h.running ? h.text : (artifact?.content ?? '');
+  const source = (h.running && h.text) || artifact?.content || '';
   const { tldr, rest } = useMemo(() => splitSummary(source), [source]);
   const generating = starting || h.running;
   const showGeneration = generating || !!h.loadError || !!startError || h.job?.status === 'error';
 
   const regenerate = () => {
-    if (confirm('요약을 다시 만들까요?')) void start();
+    if (confirm('AI로 요약을 다시 만들까요?')) void start();
   };
   const copyAction = (label: string, body: string) => (
     <button className={smallIconBtnCls} aria-label={`${label} 복사`} title="복사" disabled={!body || h.running} onClick={() => copy(body)}>
@@ -561,15 +546,8 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
   if (!generating && !error && !showGeneration) {
     if (artifact === undefined) {
       status = <Spinner text="요약을 불러오는 중…" />;
-    } else if (artifact === null && paper.field === null) {
-      status = (
-        <div className="flex items-center gap-2 text-[13px] text-fg-muted">
-          <span className="min-w-0 flex-1">분야를 확인하면 요약을 자동으로 만듭니다.</span>
-          <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>지금 만들기</button>
-        </div>
-      );
     } else if (artifact === null) {
-      status = <Spinner text="요약 준비 중…" />;
+      status = <p className="text-[13px] text-fg-muted">저장된 요약이 없습니다.</p>;
     } else if (!tldr) {
       status = <p className="text-[13px] text-fg-muted">저장된 3줄 요약이 없습니다. 아래에서 자세한 요약을 펼쳐 보세요.</p>;
     }
@@ -590,9 +568,13 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
         actions={
           <>
             {copyAction('3줄 요약', tldr)}
-            <button className={smallIconBtnCls} aria-label="요약 다시 만들기" title="다시 만들기" disabled={generating || !h.loaded} onClick={regenerate}>
-              <RotateCw size={14} />
-            </button>
+            {artifact ? (
+              <button className={smallIconBtnCls} aria-label="AI로 요약 다시 만들기" title="AI로 요약 다시 만들기" disabled={generating || !h.loaded} onClick={regenerate}>
+                <RotateCw size={14} />
+              </button>
+            ) : artifact === null && !showGeneration && (
+              <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>AI로 요약 만들기</button>
+            )}
           </>
         }
         notice={(error || showGeneration) && (

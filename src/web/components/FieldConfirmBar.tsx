@@ -82,14 +82,14 @@ export function FieldConfirmBar() {
           {FIELDS.map((field) => <option key={field} value={field}>{FIELD_LABELS[field]}</option>)}
         </select>
         <button className={smallBtnCls} disabled={!choice || saving} aria-describedby="reader-field-ai" onClick={() => void confirm()}>
-          {saving ? '저장 중…' : '확인'}
+          {saving ? '저장 중…' : '분야 확인'}
         </button>
         {!paper.fieldSuggested && canDetect && <button className="reader-button" disabled={state === 'detecting' || saving} onClick={() => void suggest()}>
           {state === 'failed' ? 'AI 추천 다시 시도' : 'AI로 분야 추천'}
         </button>}
       </div>
       <div className="flex flex-wrap items-center gap-x-1">
-        <p id="reader-field-ai" className="text-fg-muted">분야를 고르지 않아도 읽을 수 있습니다.</p>
+        <p id="reader-field-ai" className="text-fg-muted">분야를 고르지 않아도 읽을 수 있습니다. 확인은 분야만 저장합니다.</p>
         <button
           className="reader-button"
           aria-expanded={detailsOpen}
@@ -113,7 +113,7 @@ export function FieldConfirmBar() {
             {!canDetect && <p>초록이나 본문이 있으면 AI 추천을 요청할 수 있습니다.</p>}
             {fallbackNote && <p>{fallbackNote}</p>}
             <p>분야에 따라 번역 용어, 핵심 용어, 심층 분석 작성 틀, 그림 위젯 추천이 달라집니다.</p>
-            <AiUsageNotice profile="quick" detail="AI로 분야를 추천받거나 요약·토론에서 요약과 핵심 용어를 새로 만들 때 사용량이 듭니다." />
+            <AiUsageNotice profile="quick" detail="AI 분야 추천을 요청할 때 사용량이 듭니다. 요약과 핵심 용어는 요약·토론에서 각각 AI 버튼을 눌러 만듭니다." />
           </>
         )}
       </div>

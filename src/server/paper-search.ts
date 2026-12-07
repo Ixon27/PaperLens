@@ -110,7 +110,7 @@ export function searchPapers(database: DatabaseSync, query: string): { paper: Pa
     LEFT JOIN original_matches f ON f.paper_id=p.id
     LEFT JOIN annotation_matches h ON h.paper_id=p.id AND h.priority=1
     WHERE f.paper_id IS NOT NULL OR h.paper_id IS NOT NULL
-    ORDER BY p.last_opened_at DESC NULLS LAST, p.created_at DESC
+    ORDER BY p.last_opened_at DESC NULLS LAST, p.created_at DESC, p.id
   `).all(START, END, START, END, START, END, match, ...patterns) as unknown as SearchRow[];
 
   let bodyTerms: string[][] | undefined;

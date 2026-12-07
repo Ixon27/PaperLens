@@ -68,6 +68,7 @@ export async function runReferences(paperId: string, ctx: JobCtx) {
   if (!paper) throw new Error('논문을 찾을 수 없습니다');
   const blocks = sourceBlocks(getBlocks(paperId), paper.page_count ?? 0);
   const chunks = chunkBlocks(blocks.map((b) => b.text));
+  if (!chunks.length) throw new Error('PDF에서 참고문헌을 추출할 텍스트가 없습니다');
   const P = loadPrompt('references');
   const requested = resolveModel('quick');
   let by: typeof requested | null = null;
@@ -85,11 +86,11 @@ export async function runReferences(paperId: string, ctx: JobCtx) {
         let list: unknown[] | null;
         try {
           const parsed = parseJsonLoose<unknown>(text);
-          list = Array.isArray(parsed) ? parsed : [];
+          list = Array.isArray(parsed) ? parsed : null;
         } catch {
           list = null;
-          ctx.message('일부 참고문헌 파싱 실패');
         }
+        if (!list) ctx.message('일부 참고문헌 파싱 실패');
         ctx.progress(++completed / chunks.length);
         return list;
       } catch (e) {
@@ -114,6 +115,8 @@ export async function runReferences(paperId: string, ctx: JobCtx) {
       entries.push(e);
     }
   }
+  ctx.signal.throwIfAborted();
+  if (failed === chunks.length) throw new Error('AI의 참고문헌 응답을 읽지 못했습니다');
   putArtifact(paperId, 'references', JSON.stringify(entries), { count: entries.length, failedChunks: failed }, by);
 }
 

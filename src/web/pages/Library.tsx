@@ -718,9 +718,6 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                       if (activeId !== paper.id) setView((previous) => ({ ...previous, paperId: paper.id }));
                       setCompactPreview(true);
                       requestAnimationFrame(() => backToListRef.current?.focus({ preventScroll: true }));
-                      void api(`/api/papers/${paper.id}/opened`, { method: 'POST' })
-                        .then(reload)
-                        .catch((error: Error) => toast(error.message, { tone: 'error' }));
                     }}
                     selected={selectionMode ? selected.has(paper.id) : undefined}
                     onSelect={() => setSelected((previous) => {

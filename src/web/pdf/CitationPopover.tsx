@@ -3,6 +3,9 @@ import { X } from 'lucide-react';
 import { Link } from 'wouter';
 import { api, subscribeJob } from '../api';
 import { smallBtnCls } from '../components/Dialog';
+import { ReferenceExtraction } from '../components/ReferenceExtraction';
+import { ResultLoadFeedback } from '../panels/ResultFeedback';
+import { useResultData } from '../panels/useResultData';
 import type { CiteHit } from './citation';
 
 export interface RefEntryDto {
@@ -28,7 +31,7 @@ export interface WorkSummaryDto {
   inLibrary: string | null;
 }
 
-type CitationResponse = { status: 'pending'; jobId: string } | { status: 'ok'; entries: RefEntryDto[] };
+type CitationResponse = { status: 'missing' } | { status: 'pending'; jobId: string } | { status: 'ok'; entries: RefEntryDto[] };
 
 interface ImportResult {
   paperId: string;
@@ -118,7 +121,7 @@ export function LibraryButton({ imp, doi, label, onNeedDoi }: { imp: ImportState
         {imp.progress !== null && <span className="text-[11px] tabular-nums text-fg-muted">가져오는 중 {Math.round(imp.progress * 100)}%</span>}
         {imp.error && <span className="text-[11px] text-danger">{imp.error}</span>}
         {imp.message && <span className="text-[11px] text-fg-muted">{imp.message}</span>}
-        <Link href={`/paper/${imp.libId}`} className={accentLinkBtn}>
+        <Link href={`/paper/${imp.libId}?view=read`} className={accentLinkBtn}>
           열기
         </Link>
         <button className={smallBtnCls} disabled={imp.busy || imp.progress !== null} onClick={() => void imp.retry(imp.libId!)}>
@@ -272,38 +275,10 @@ export interface PopoverPos {
 /** Popover for a clicked in-text citation, absolutely positioned inside the PDF pane. */
 export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: string; hit: CiteHit; pos: PopoverPos; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [state, setState] = useState<{ kind: 'loading' } | { kind: 'pending' } | { kind: 'ok'; entries: RefEntryDto[] } | { kind: 'error'; message: string }>({
-    kind: 'loading',
-  });
   const query = hitQuery(hit);
-
-  useEffect(() => {
-    let alive = true;
-    let unsub: (() => void) | null = null;
-    const load = async () => {
-      try {
-        const r = await api<CitationResponse>(`/api/papers/${paperId}/citation?${query}`);
-        if (!alive) return;
-        if (r.status === 'ok') {
-          setState({ kind: 'ok', entries: r.entries });
-          return;
-        }
-        setState({ kind: 'pending' });
-        unsub = subscribeJob(r.jobId, (event, data) => {
-          if (!alive) return;
-          if (event === 'done') void load();
-          else if (event === 'error') setState({ kind: 'error', message: (data as { message?: string }).message ?? '참고문헌 추출 실패' });
-        });
-      } catch (e) {
-        if (alive) setState({ kind: 'error', message: e instanceof Error ? e.message : String(e) });
-      }
-    };
-    void load();
-    return () => {
-      alive = false;
-      unsub?.();
-    };
-  }, [paperId, query]);
+  const read = useCallback((signal: AbortSignal) =>
+    api<CitationResponse>(`/api/papers/${paperId}/citation?${query}`, { signal }), [paperId, query]);
+  const { data, loading, error, reload } = useResultData(read);
 
   useLayoutEffect(() => ref.current?.focus({ preventScroll: true }), []);
 
@@ -352,15 +327,17 @@ export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: strin
           <X size={15} aria-hidden="true" />
         </button>
       </div>
-      {state.kind === 'loading' && <div className="p-2 text-[12.5px] text-fg-muted">불러오는 중…</div>}
-      {state.kind === 'pending' && <div className="p-2 text-[12.5px] text-fg-muted">참고문헌 목록 추출 중…</div>}
-      {state.kind === 'error' && <div className="p-2 text-[12.5px] text-danger">{state.message}</div>}
-      {state.kind === 'ok' && !state.entries.length && (
+      <ResultLoadFeedback label="인용" loading={loading} error={error} reload={reload} />
+      {data && data.status !== 'ok' && (
+        <ReferenceExtraction paperId={paperId} reload={reload} reading={loading || error !== null}
+          existingJobId={data.status === 'pending' ? data.jobId : undefined} />
+      )}
+      {data?.status === 'ok' && !data.entries.length && (
         <div className="p-2 text-[12.5px] text-fg-muted">참고문헌에서 {label}를 찾지 못했습니다</div>
       )}
-      {state.kind === 'ok' && state.entries.length > 0 && (
+      {data?.status === 'ok' && data.entries.length > 0 && (
         <div className="flex flex-col gap-1.5">
-          {state.entries.map((e) => (
+          {data.entries.map((e) => (
             <RefCard key={e.key} entry={e} />
           ))}
         </div>

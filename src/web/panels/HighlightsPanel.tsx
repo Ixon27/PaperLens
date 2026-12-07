@@ -50,7 +50,7 @@ type NoteDraft = { note?: string; color?: HighlightColor };
 
 function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto; label: string; editing: boolean; onEdit(): void; onClose(): void }) {
   const { paper, updateHighlight, deleteHighlight } = usePaper();
-  const { utilsRef, numPages } = useViewer();
+  const { viewHighlight, numPages } = useViewer();
   const [draft, setDraft] = useState<NoteDraft | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,7 +117,7 @@ function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto
       </div>
       {h.note && <p className="whitespace-pre-wrap break-words border-l-2 border-line-strong pl-3 text-[13px] leading-relaxed text-fg"><span className="sr-only">저장된 메모: </span>{h.note}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={smallBtnCls} disabled={!canJump} onClick={() => utilsRef.current?.scrollToHighlight(toAppHighlight(h))}>PDF 원문 보기</button>
+        <button type="button" className={smallBtnCls} disabled={!canJump} onClick={() => viewHighlight(toAppHighlight(h))}>PDF 원문 보기</button>
         {!editing && <button type="button" ref={editButton} className={smallBtnCls} aria-label={`${label} 메모 편집`} onClick={() => {
           if (!draft) setDraft({});
           onEdit();

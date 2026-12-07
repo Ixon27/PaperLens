@@ -1,9 +1,10 @@
 import { BookOpen, ChevronLeft, ChevronRight, FileSearch } from 'lucide-react';
-import { GlobalWorkerOptions, getDocument, MissingPDFException, TextLayer, type PDFDocumentProxy, type PDFPageProxy, type RenderTask } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { TextLayer, type PDFDocumentProxy, type PDFPageProxy, type RenderTask } from 'pdfjs-dist';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'wouter';
+import { ApiError } from '../api';
+import { usePdfDocument } from '../pdf/usePdfDocument';
 import type { PaperDto } from '../types';
 import { flushReadingPage, readingPage, rememberReadingPage } from '../state/readingPosition';
 import './LibraryReader.css';
@@ -116,28 +117,13 @@ function LibraryPdfPage({ pdf, pageNumber }: { pdf: PDFDocumentProxy; pageNumber
 
 function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
   const paperId = encodeURIComponent(paper.id);
-  const [document, setDocument] = useState<PDFDocumentProxy | 'missing' | 'error' | null>(null);
+  const document = usePdfDocument(paper.hasPdf ? paper.id : null);
   const [requestedPage, setRequestedPage] = useState(() => readingPage(paper));
 
   useEffect(() => () => flushReadingPage(paper.id), [paper.id]);
 
-  useEffect(() => {
-    if (!paper.hasPdf) return;
-    GlobalWorkerOptions.workerSrc = workerUrl;
-    const task = getDocument({ url: `/api/papers/${paperId}/pdf`, isEvalSupported: false });
-    let active = true;
-    void task.promise.then((pdf) => {
-      if (active) setDocument(pdf);
-    }, (error: unknown) => {
-      if (active) setDocument(error instanceof MissingPDFException ? 'missing' : 'error');
-    });
-    return () => {
-      active = false;
-      void task.destroy().catch(() => {});
-    };
-  }, [paper.hasPdf, paperId]);
-
-  const pdf = document && typeof document === 'object' ? document : null;
+  const pdf = document instanceof Error ? null : document;
+  const missing = document instanceof ApiError && document.status === 404;
   const total = pdf?.numPages ?? 0;
   const pageNumber = Math.min(requestedPage, total || paper.pageCount || requestedPage);
   const turn = (direction: -1 | 1) => {
@@ -199,7 +185,7 @@ function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
       <div className="library-reader__well" role="group" aria-label="PDF 내용" tabIndex={pdf ? 0 : undefined} aria-keyshortcuts={pdf ? 'ArrowLeft ArrowRight' : undefined}>
         {pdf ? <LibraryPdfPage key={pageNumber} pdf={pdf} pageNumber={pageNumber} /> : (
           <p className="library-reader__message" role="status">
-            {!paper.hasPdf || document === 'missing' ? '첨부된 PDF가 없습니다.' : document === 'error' ? 'PDF를 열지 못했습니다.' : 'PDF 불러오는 중…'}
+            {!paper.hasPdf || missing ? '첨부된 PDF가 없습니다.' : document instanceof Error ? 'PDF를 열지 못했습니다.' : 'PDF 불러오는 중…'}
           </p>
         )}
       </div>

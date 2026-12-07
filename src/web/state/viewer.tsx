@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type ReactNode } from 'react';
 import type { Highlight, PdfHighlighterUtils } from 'react-pdf-highlighter-extended';
 import { rangesFor, showSource } from '../pdf/syncHighlight';
 import type { AskInput, BlockDto } from '../types';
@@ -13,6 +13,7 @@ export interface ViewerState {
   utilsRef: MutableRefObject<PdfHighlighterUtils | null>;
   /** Scroll the PDF to page n (switches back to split view first if the PDF is hidden). */
   jumpToPage(n: number): void;
+  viewHighlight(highlight: Highlight): void;
   scrollToBlock(b: BlockDto): void;
   revealSource(block: BlockDto, start: number, end: number): void;
   /** Updated by PdfPane from the viewer eventBus 'pagechanging' event. */
@@ -145,6 +146,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
   const tabRef = useRef(tab);
   const paneRef = useRef({ compact, primaryPane, pdfMode });
   paneRef.current = { compact, primaryPane, pdfMode };
+  const pendingHighlight = useRef<Highlight | null>(null);
   const sourceCleanup = useRef<(() => void) | null>(null);
   const sourceTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => {
@@ -174,6 +176,32 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     const viewer = utilsRef.current?.getViewer();
     if (viewer && n >= 1 && n <= viewer.pagesCount) viewer.currentPageNumber = n;
   }, [readDocument]);
+
+  const scrollToSavedHighlight = useCallback((highlight: Highlight, focus: boolean) => {
+    const utils = utilsRef.current;
+    const viewer = utils?.getViewer();
+    if (!utils || !viewer?.getPageView(highlight.position.boundingRect.pageNumber - 1)?.viewport) return;
+    if (focus) viewer.container.focus({ preventScroll: true });
+    utils.scrollToHighlight(highlight);
+  }, []);
+
+  const viewHighlight = useCallback((highlight: Highlight) => {
+    const pane = paneRef.current;
+    if (pane.compact ? pane.primaryPane !== 'document' : pane.pdfMode === 'full-panel') {
+      pendingHighlight.current = highlight;
+      readDocument();
+    } else {
+      scrollToSavedHighlight(highlight, false);
+    }
+  }, [readDocument, scrollToSavedHighlight]);
+
+  useLayoutEffect(() => {
+    const highlight = pendingHighlight.current;
+    if (!highlight || (compact ? primaryPane !== 'document' : pdfMode === 'full-panel')) return;
+    // Wait until the PDF is visible and no longer inert before transferring focus and scrolling.
+    pendingHighlight.current = null;
+    scrollToSavedHighlight(highlight, true);
+  }, [compact, primaryPane, pdfMode, scrollToSavedHighlight]);
 
   const scrollToBlock = useCallback((b: BlockDto) => {
     readDocument();
@@ -287,6 +315,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     () => ({
       utilsRef,
       jumpToPage,
+      viewHighlight,
       scrollToBlock,
       revealSource,
       currentPage,
@@ -322,6 +351,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     }),
     [
       jumpToPage,
+      viewHighlight,
       scrollToBlock,
       revealSource,
       currentPage,

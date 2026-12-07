@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { getArtifact, madeByOf } from '../db';
 import { HttpError } from '../http-error';
+import { activeJob } from '../jobs';
 import { libraryIdForDoi, getRelated } from '../tasks/related';
 import { loadReferences, startReferences, type RefEntry } from '../tasks/references';
 import { startLineage, type LineageContent } from '../tasks/lineage';
@@ -32,7 +33,8 @@ citations.get('/papers/:id/lineage', (c) => {
 
 citations.post('/papers/:id/references', (c) => {
   const p = requirePaper(c.req.param('id'));
-  return c.json({ jobId: startReferences(p.id) });
+  const jobId = activeJob(p.id, 'references')?.id ?? (getArtifact(p.id, 'references') ? null : startReferences(p.id));
+  return c.json({ jobId });
 });
 
 /** Full references list (or `entries: null` while none is extracted yet) and who extracted it. */
@@ -51,7 +53,10 @@ citations.get('/papers/:id/citation', (c) => {
   if (!keysParam && !(family && year)) throw new HttpError(400, 'keys 또는 family·year 가 필요합니다');
 
   const entries = loadReferences(p.id);
-  if (!entries) return c.json({ status: 'pending', jobId: startReferences(p.id) });
+  if (!entries) {
+    const job = activeJob(p.id, 'references');
+    return c.json(job ? { status: 'pending', jobId: job.id } : { status: 'missing' });
+  }
 
   let found: RefEntry[];
   if (keysParam) {

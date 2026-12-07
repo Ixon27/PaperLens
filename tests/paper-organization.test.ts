@@ -41,7 +41,7 @@ beforeEach(() => {
 
 describe('explicit paper organization', () => {
   it('defaults to unstarred/unread and never infers read status from opening a paper', async () => {
-    const response = await app.request('/api/papers/a');
+    const response = await app.request('/api/papers/a/reading-session', { method: 'POST' });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ starred: false, readStatus: 'unread' });
     expect(getPaper('a')).toMatchObject({ starred: 0, read_status: 'unread', last_opened_at: expect.any(String) });
@@ -62,7 +62,7 @@ describe('explicit paper organization', () => {
     expect(await (await patch({ starred: true, readStatus: 'reading' })).json()).toMatchObject({ starred: true, readStatus: 'reading' });
     expect(await (await patch({ title: 'Edited title' })).json()).toMatchObject({ title: 'Edited title', starred: true, readStatus: 'reading' });
     expect(await (await patch({ readStatus: 'read' })).json()).toMatchObject({ starred: true, readStatus: 'read' });
-    await app.request('/api/papers/a');
+    await app.request('/api/papers/a/reading-session', { method: 'POST' });
     expect(getPaper('a')?.read_status).toBe('read');
     expect(await (await patch({ starred: false, readStatus: 'unread' })).json()).toMatchObject({ starred: false, readStatus: 'unread' });
   });
@@ -81,6 +81,45 @@ describe('explicit paper organization', () => {
     expect((await app.request('/api/papers/a', { method: 'PATCH', body: '{' })).status).toBe(400);
     expect((await jsonRequest('/papers/missing', 'PATCH', { starred: true })).status).toBe(404);
     expect(getPaper('a')).toMatchObject({ starred: 0, read_status: 'unread' });
+  });
+});
+
+describe('partial paper metadata edits', () => {
+  it('leaves unedited metadata and a suggested field alone, and saves an explicit field with the other edits', async () => {
+    db.prepare("UPDATE papers SET field_suggested='physics', year=2024, journal='Retained Journal' WHERE id='a'").run();
+    const titleOnly = await patch({ title: 'Retitled result' });
+    expect(titleOnly.status).toBe(200);
+    expect(await titleOnly.json()).toMatchObject({
+      title: 'Retitled result', field: null, fieldSuggested: 'physics', year: 2024,
+      journal: 'Retained Journal', authors: [{ given: 'Ada', family: 'Lovelace' }],
+    });
+    const explicit = await patch({ title: 'Reviewed result', field: 'physics', year: null });
+    expect(explicit.status).toBe(200);
+    expect(await explicit.json()).toMatchObject({ title: 'Reviewed result', field: 'physics', year: null, journal: 'Retained Journal' });
+    expect((await search('Reviewed')).map((row) => row.id)).toEqual(['a']);
+    expect(await search('Retitled')).toEqual([]);
+  });
+
+  it.each([{ year: '2021abc' }, { year: 2021.5 }, { year: 0 }, { year: 10000 }, { field: 'auto' }])
+    ('rejects invalid metadata without saving other fields: %j', async (invalid) => {
+      const before = getPaper('a');
+      expect((await patch({ title: 'Must not save', field: 'physics', ...invalid })).status).toBe(400);
+      expect(getPaper('a')).toEqual(before);
+      expect(await search('Quantum')).toHaveLength(1);
+    });
+
+  it('does not change the title or confirm a field when the DOI conflicts', async () => {
+    db.prepare("UPDATE papers SET doi='10.1234/already-used' WHERE id='b'").run();
+    const before = getPaper('a');
+    expect((await patch({ title: 'Must not save', field: 'physics', doi: 'https://doi.org/10.1234/ALREADY-USED' })).status).toBe(409);
+    expect(getPaper('a')).toEqual(before);
+  });
+
+  it('does not mark unchanged metadata as updated', async () => {
+    const before = getPaper('a');
+    expect((await patch({})).status).toBe(200);
+    expect((await patch({ title: ' Quantum transport ' })).status).toBe(200);
+    expect(getPaper('a')).toEqual(before);
   });
 });
 

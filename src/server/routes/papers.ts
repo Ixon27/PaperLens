@@ -83,7 +83,7 @@ function paperDto(p: PaperRow) {
 papers.get('/papers', (c) => {
   const q = c.req.query('q')?.trim();
   if (q) return c.json(searchPapers(db, q).map(({ paper, match }) => ({ ...paperDto(paper), searchMatch: match })));
-  const rows = db.prepare('SELECT * FROM papers ORDER BY last_opened_at DESC NULLS LAST, created_at DESC').all() as unknown as PaperRow[];
+  const rows = db.prepare('SELECT * FROM papers ORDER BY last_opened_at DESC NULLS LAST, created_at DESC, id').all() as unknown as PaperRow[];
   return c.json(rows.map(paperDto));
 });
 
@@ -150,14 +150,6 @@ papers.put('/papers/folder', async (c) => {
   return c.json(updated);
 });
 
-papers.post('/papers/:id/opened', (c) => {
-  const id = c.req.param('id');
-  if (!db.prepare('UPDATE papers SET last_opened_at=? WHERE id=?').run(now(), id).changes) {
-    throw new HttpError(404, '논문을 찾을 수 없습니다');
-  }
-  return c.json({ ok: true });
-});
-
 papers.put('/papers/:id/reading-position', async (c) => {
   const body = await c.req.json<{ page?: unknown }>().catch(() => { throw new HttpError(400, '올바른 쪽 번호를 보내세요'); });
   const page = body?.page;
@@ -174,7 +166,13 @@ papers.put('/papers/:id/reading-position', async (c) => {
 
 papers.get('/papers/:id', (c) => {
   const p = requirePaper(c.req.param('id'));
-  db.prepare('UPDATE papers SET last_opened_at=? WHERE id=?').run(now(), p.id);
+  return c.json({ ...paperDto(p), abstract: p.abstract });
+});
+
+papers.post('/papers/:id/reading-session', (c) => {
+  const p = requirePaper(c.req.param('id'));
+  p.last_opened_at = now();
+  db.prepare('UPDATE papers SET last_opened_at=? WHERE id=?').run(p.last_opened_at, p.id);
   return c.json({ ...paperDto(p), abstract: p.abstract });
 });
 
@@ -203,11 +201,12 @@ papers.post('/papers/:id/field/suggest', async (c) => {
 });
 
 papers.patch('/papers/:id', async (c) => {
-  const p = requirePaper(c.req.param('id'));
+  const id = c.req.param('id');
   const body = await c.req.json<{
     title?: string;
     authors?: { family: string; given?: string }[];
     year?: number | null;
+    field?: unknown;
     journal?: string | null;
     volume?: string | null;
     issue?: string | null;
@@ -216,53 +215,81 @@ papers.patch('/papers/:id', async (c) => {
     starred?: unknown;
     readStatus?: unknown;
   }>().catch(() => { throw new HttpError(400, '올바른 JSON 변경 내용을 보내세요'); });
+  let current = requirePaper(id);
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '논문 변경 내용은 객체여야 합니다');
   if (body.starred !== undefined && typeof body.starred !== 'boolean') throw new HttpError(400, 'starred는 true 또는 false여야 합니다');
   if (body.readStatus !== undefined && body.readStatus !== 'unread' && body.readStatus !== 'reading' && body.readStatus !== 'read') {
     throw new HttpError(400, 'readStatus는 unread, reading 또는 read여야 합니다');
   }
-  const starred = body.starred === undefined ? p.starred : body.starred ? 1 : 0;
-  const readStatus = body.readStatus === undefined ? p.read_status : body.readStatus;
-  const doi = body.doi === undefined ? p.doi : body.doi?.trim() ? normalizeDoi(body.doi.trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')) : null;
-  if (doi && doi !== p.doi) {
-    const other = paperIdByDoi(doi);
-    if (other && other !== p.id) throw new HttpError(409, '다른 논문이 이미 이 DOI를 씁니다');
+  if (body.field !== undefined && !isFieldId(body.field)) throw new HttpError(400, '분야를 고르세요');
+  if (body.year !== undefined && body.year !== null && (!Number.isInteger(body.year) || body.year < 1 || body.year > 9999)) {
+    throw new HttpError(400, '연도는 1~9999의 정수 또는 빈 값이어야 합니다');
   }
-  const pick = <T>(v: T | undefined, cur: T) => (v === undefined ? cur : v);
-  const blank = (v: string | null | undefined) => (typeof v === 'string' && !v.trim() ? null : v);
-  const title = body.title?.trim() || p.title;
-  const authors = body.authors
-    ? JSON.stringify(body.authors.filter((a) => a.family?.trim()).map((a) => ({ family: a.family.trim(), given: a.given?.trim() || undefined })))
-    : p.authors;
-  let ids = { openalex_id: p.openalex_id, pmid: p.pmid, pmcid: p.pmcid };
-  if (doi && doi !== p.doi && !p.openalex_id) {
-    const w = await openalex.getByDoi(doi).catch(() => null);
-    if (w) {
-      const s = openalex.toSummary(w);
-      ids = { openalex_id: s.openalexId, pmid: s.pmid, pmcid: s.pmcid };
+  if (body.title !== undefined && (typeof body.title !== 'string' || !body.title.trim())) {
+    throw new HttpError(400, '제목을 입력하세요');
+  }
+  const textFields = ['journal', 'volume', 'issue', 'pages', 'doi'] as const;
+  for (const key of textFields) {
+    if (body[key] !== undefined && body[key] !== null && typeof body[key] !== 'string') {
+      throw new HttpError(400, `${key}는 문자열 또는 빈 값이어야 합니다`);
     }
   }
-  db.prepare(
-    `UPDATE papers SET title=?, authors=?, year=?, journal=?, volume=?, issue=?, pages=?, doi=?, openalex_id=?, pmid=?, pmcid=?, starred=?, read_status=?, updated_at=? WHERE id=?`,
-  ).run(
-    title,
-    authors,
-    pick(body.year, p.year),
-    pick(blank(body.journal), p.journal),
-    pick(blank(body.volume), p.volume),
-    pick(blank(body.issue), p.issue),
-    pick(blank(body.pages), p.pages),
-    doi,
-    ids.openalex_id,
-    ids.pmid,
-    ids.pmcid,
-    starred,
-    readStatus,
-    now(),
-    p.id,
-  );
-  refreshFts(p.id);
-  return c.json({ ...paperDto(getPaper(p.id)!), abstract: p.abstract });
+  if (body.authors !== undefined && (!Array.isArray(body.authors) || body.authors.some((a) =>
+    !a || typeof a.family !== 'string' || (a.given !== undefined && typeof a.given !== 'string')))) {
+    throw new HttpError(400, '올바른 저자 목록을 보내세요');
+  }
+  const doi = body.doi === undefined ? undefined
+    : normalizeDoi(body.doi?.trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, '') ?? '') || null;
+  let related: openalex.WorkSummary | undefined;
+  if (doi && doi !== current.doi) {
+    const checkDoi = () => {
+      const other = paperIdByDoi(doi);
+      if (other && other !== id) throw new HttpError(409, '다른 논문이 이미 이 DOI를 씁니다');
+    };
+    checkDoi();
+    if (!current.openalex_id) {
+      const work = await openalex.getByDoi(doi).catch(() => null);
+      // Recheck after the lookup so concurrent edits are not overwritten.
+      current = requirePaper(id);
+      checkDoi();
+      if (work) related = openalex.toSummary(work);
+    }
+  }
+  const columns: string[] = [];
+  const values: (string | number | null)[] = [];
+  const add = (column: keyof PaperRow, value: string | number | null | undefined) => {
+    if (value === undefined || value === current[column]) return;
+    columns.push(`${column}=?`);
+    values.push(value);
+  };
+  add('title', body.title?.trim());
+  if (body.authors !== undefined) {
+    add('authors', JSON.stringify(body.authors.filter((a) => a.family.trim())
+      .map((a) => ({ family: a.family.trim(), given: a.given?.trim() || undefined }))));
+  }
+  const refreshSearch = columns.length > 0;
+  add('year', body.year);
+  add('field', isFieldId(body.field) ? body.field : undefined);
+  add('starred', body.starred === undefined ? undefined : body.starred ? 1 : 0);
+  add('read_status', body.readStatus);
+  for (const key of ['journal', 'volume', 'issue', 'pages'] as const) {
+    const value = body[key];
+    add(key, typeof value === 'string' && !value.trim() ? null : value);
+  }
+  add('doi', doi);
+  if (related && doi !== current.doi && !current.openalex_id) {
+    add('openalex_id', related.openalexId);
+    add('pmid', related.pmid);
+    add('pmcid', related.pmcid);
+  }
+  if (!columns.length) return c.json({ ...paperDto(current), abstract: current.abstract });
+
+  tx(() => {
+    db.prepare(`UPDATE papers SET ${columns.join(', ')}, updated_at=? WHERE id=?`).run(...values, now(), id);
+    if (refreshSearch) refreshFts(id);
+  });
+  const updated = requirePaper(id);
+  return c.json({ ...paperDto(updated), abstract: updated.abstract });
 });
 
 papers.delete('/papers/:id', (c) => {

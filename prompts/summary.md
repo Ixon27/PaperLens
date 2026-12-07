@@ -1,4 +1,4 @@
-<!-- paper-reader 요약 요청서. 요약·토론 패널을 처음 열 때 빠른 작업 모델로 만든다. 논문 본문은 system 으로 따로 붙는다. 치환자: {title} {context} -->
+<!-- paper-reader 요약 요청서. 사용자가 요약 생성을 요청했을 때 빠른 작업 모델로 만든다. 논문 본문은 system 으로 따로 붙는다. 치환자: {title} {context} -->
 
 ## === PROMPT ===
 '{title}' 이 논문 하나만 다룬다. 읽는 사람: {context}

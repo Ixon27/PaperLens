@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { FIELD_LABELS } from '../../shared/fields';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { ComparisonDialog, ComparisonReturnLink, ComparisonSourceNavigation } from '../components/ComparisonDialog';
 import { PresentationPanel } from '../panels/PresentationPanel';
 import { SearchHighlightNavigation } from '../components/SearchHighlightNavigation';
@@ -31,7 +31,6 @@ import { ExportDialog } from '../components/ExportDialog';
 import { FieldConfirmBar } from '../components/FieldConfirmBar';
 import { JobBar, Spinner } from '../components/JobBar';
 import { MetadataDialog } from '../components/MetadataDialog';
-import { useToast } from '../components/Toast';
 import { AnalysisPanel } from '../panels/AnalysisPanel';
 import { CitationsPanel } from '../panels/CitationsPanel';
 import { HighlightsPanel } from '../panels/HighlightsPanel';
@@ -175,12 +174,21 @@ function Separator({ value, min, max, label, controls, onChange, storageKey }: {
 export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?: string }) {
   const [paper, setPaper] = useState<PaperDto | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Share the opening request if effects are replayed before the initial response.
+  const readerEntry = useRef<Promise<PaperDto> | true | null>(null);
 
   const reloadPaper = useCallback(async () => {
+    const entry = readerEntry.current;
     try {
-      setPaper(await api<PaperDto>(`/api/papers/${id}`));
+      const path = `/api/papers/${encodeURIComponent(id)}`;
+      const detail = entry === true
+        ? await api<PaperDto>(path)
+        : await (entry ?? (readerEntry.current = api<PaperDto>(`${path}/reading-session`, { method: 'POST' })));
+      readerEntry.current = true;
+      setPaper(detail);
       setError(null);
     } catch (e) {
+      if (entry !== true) readerEntry.current = null;
       setError((e as Error).message);
     }
   }, [id]);
@@ -521,28 +529,37 @@ function Blocked({ text }: { text: string }) {
   return <p className="reader-blocked">{text}</p>;
 }
 
+type PdfAttachFailure = { fileName: string; message: string; retryFile?: File };
+
 function PdfDropZone({ importJob }: { importJob: JobHandle }) {
   const { paper, reloadPaper } = usePaper();
   const [over, setOver] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [failure, setFailure] = useState<PdfAttachFailure | null>(null);
+  const uploadInFlight = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  const toast = useToast();
+  const chooseRef = useRef<HTMLButtonElement>(null);
 
   const upload = async (file: File | undefined) => {
-    if (!file || uploading) return;
+    if (!file || uploadInFlight.current || uploading || importJob.running) return;
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      toast('PDF 파일만 붙일 수 있습니다', { tone: 'error' });
+      setFailure({ fileName: file.name, message: 'PDF 파일만 붙일 수 있습니다.' });
       return;
     }
+    uploadInFlight.current = true;
+    setFailure(null);
     setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', file);
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/pdf`, { method: 'POST', body: fd });
       importJob.attach(jobId);
-    } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : '서버에 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.';
+      const retryable = !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429;
+      setFailure({ fileName: file.name, message, retryFile: retryable ? file : undefined });
     } finally {
+      uploadInFlight.current = false;
       setUploading(false);
     }
   };
@@ -565,7 +582,7 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
       aria-busy={uploading}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!uploading) setOver(true);
+        if (!uploadInFlight.current && !uploading) setOver(true);
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
@@ -582,9 +599,9 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
         <h2>PDF를 추가하세요</h2>
         <p>이 논문에 첨부할 PDF를 선택하거나 여기에 끌어다 놓으세요.</p>
         {importJob.job?.message && importJob.job.status === 'done' && <div className="text-[13px] text-warning">{importJob.job.message}</div>}
-        {importJob.job?.status === 'error' && <div className="text-[13px] text-danger">{importJob.job.error}</div>}
-        <button className={primaryBtnCls} disabled={uploading} onClick={() => fileRef.current?.click()}>
-          {uploading ? '올리는 중…' : 'PDF 선택'}
+        {importJob.job?.status === 'error' && <div role="alert" className="text-[13px] text-danger">{importJob.job.error}</div>}
+        <button type="button" ref={chooseRef} className={primaryBtnCls} disabled={uploading} onClick={() => fileRef.current?.click()}>
+          {uploading ? '올리는 중…' : failure ? '다른 PDF 선택' : 'PDF 선택'}
         </button>
         <input
           ref={fileRef}
@@ -596,6 +613,20 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
             e.target.value = '';
           }}
         />
+        {failure && (
+          <div className="grid min-w-0 max-w-md gap-2 rounded-lg bg-danger-soft p-3">
+            <div role="alert" className="break-words text-[13px] text-danger">
+              <strong>PDF 첨부 실패: {failure.fileName}</strong><br />{failure.message}
+            </div>
+            <div className="flex flex-wrap justify-center gap-2">
+              {failure.retryFile && <button type="button" className="reader-button" onClick={() => void upload(failure.retryFile)}>다시 시도</button>}
+              <button type="button" className="reader-button" onClick={() => {
+                setFailure(null);
+                chooseRef.current?.focus();
+              }}>오류 닫기</button>
+            </div>
+          </div>
+        )}
         <button className="reader-button" disabled={uploading} onClick={() => void reloadPaper()}>
           다시 확인
         </button>
