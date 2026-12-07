@@ -6,32 +6,70 @@ const ACTION_LABEL: Record<Exclude<AskInput['action'], 'ask'>, string> = { expla
 
 /**
  * Messages of one thread and a streaming `send`. `onThread` receives the thread after each answer
- * (its title may have changed). `send` takes a thread id, or a function creating the thread on first use.
+ * (its title may have changed). `send` takes a thread id or a function creating it on first use
+ * and returns an error message on failure, or null when the answer was saved.
  */
 export function useThreadChat(onThread?: (t: ThreadDto) => void) {
   const [items, setItems] = useState<ChatItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const loadRef = useRef<AbortController | null>(null);
+  const messageNonce = useRef(0);
   const onThreadRef = useRef(onThread);
   onThreadRef.current = onThread;
 
-  useEffect(() => () => abortRef.current?.abort(), []);
-
-  const load = useCallback(async (tid: string) => {
-    setItems(await api<MessageDto[]>(`/api/threads/${tid}/messages`));
+  useEffect(() => () => {
+    const load = loadRef.current;
+    const send = abortRef.current;
+    loadRef.current = abortRef.current = null;
+    load?.abort();
+    send?.abort();
   }, []);
 
-  const clear = useCallback(() => setItems([]), []);
+  const load = useCallback(async (tid: string) => {
+    loadRef.current?.abort();
+    const ac = new AbortController();
+    loadRef.current = ac;
+    setItems([]);
+    setLoadError(null);
+    setLoading(true);
+    try {
+      const messages = await api<MessageDto[]>(`/api/threads/${tid}/messages`, { signal: ac.signal });
+      if (loadRef.current === ac) setItems(messages);
+    } catch (e) {
+      if (loadRef.current === ac) {
+        setLoadError((e as Error).message);
+        throw e;
+      }
+    } finally {
+      if (loadRef.current === ac) {
+        loadRef.current = null;
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  const clear = useCallback(() => {
+    loadRef.current?.abort();
+    loadRef.current = null;
+    setLoading(false);
+    setLoadError(null);
+    setItems([]);
+  }, []);
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
-  const send = useCallback(async (thread: string | (() => Promise<string>), ask: AskInput) => {
+  const send = useCallback(async (thread: string | (() => Promise<string>), ask: AskInput, { retainFailure = true } = {}) => {
+    if (abortRef.current || loadRef.current) return '다른 요청을 처리 중입니다';
     setBusy(true);
     const ac = new AbortController();
     abortRef.current = ac;
     const stamp = new Date().toISOString();
-    const tempUserId = `tmp-user-${stamp}`;
-    const liveId = `tmp-live-${stamp}`;
+    const id = ++messageNonce.current;
+    const tempUserId = `tmp-user-${id}`;
+    const liveId = `tmp-live-${id}`;
     const patchLive = (fn: (m: ChatItem) => ChatItem) => setItems((list) => list.map((m) => (m.id === liveId ? fn(m) : m)));
     setItems((list) => [
       ...list,
@@ -49,11 +87,20 @@ export function useThreadChat(onThread?: (t: ThreadDto) => void) {
       { id: liveId, role: 'assistant', action: null, content: '', quote: null, page: null, imageUrl: null, by: null, createdAt: stamp, streaming: true },
     ]);
     let finished = false;
+    let failure: string | null = null;
+    const fail = (message: string) => {
+      failure = message;
+      if (abortRef.current !== ac) return;
+      if (retainFailure) patchLive((m) => ({ ...m, streaming: false, error: message }));
+      else setItems((list) => list.filter((m) => m.id !== tempUserId && m.id !== liveId));
+    };
     try {
       const tid = typeof thread === 'string' ? thread : await thread();
+      ac.signal.throwIfAborted();
       await postSse(`/api/threads/${tid}/ask`, ask, {
         signal: ac.signal,
         onEvent: (event, data) => {
+          if (abortRef.current !== ac || finished) return;
           if (event === 'user') {
             const { message } = data as { message: MessageDto };
             // keep the local data URL thumbnail: it is already decoded
@@ -69,18 +116,21 @@ export function useThreadChat(onThread?: (t: ThreadDto) => void) {
           } else if (event === 'error') {
             finished = true;
             const { message } = data as { message: string };
-            patchLive((m) => ({ ...m, streaming: false, error: message }));
+            fail(message);
           }
         },
       });
-      if (!finished) patchLive((m) => ({ ...m, streaming: false, error: '응답이 끊겼습니다' }));
+      if (!finished) fail('응답이 끊겼습니다');
     } catch (e) {
-      patchLive((m) => ({ ...m, streaming: false, error: ac.signal.aborted ? '중지됨' : (e as Error).message }));
+      if (!finished) fail(ac.signal.aborted ? '중지됨' : (e as Error).message);
     } finally {
-      if (abortRef.current === ac) abortRef.current = null;
-      setBusy(false);
+      if (abortRef.current === ac) {
+        abortRef.current = null;
+        setBusy(false);
+      }
     }
+    return failure;
   }, []);
 
-  return { items, busy, load, clear, send, stop };
+  return { items, busy, loading, loadError, load, clear, send, stop };
 }

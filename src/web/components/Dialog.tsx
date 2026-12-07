@@ -9,6 +9,7 @@ const EXIT_MS = 150;
 /**
  * Modal shell. Esc, a backdrop press and ✕ play the exit animation, then call `onClose`.
  * `footer` may be a function receiving that animated close (for 취소-style buttons).
+ * `canClose` can stop a dismissal before the exit animation starts.
  */
 export function Dialog({
   title,
@@ -17,6 +18,7 @@ export function Dialog({
   footer,
   width = 520,
   dismissible = true,
+  canClose,
 }: {
   title: string;
   onClose(): void;
@@ -24,6 +26,7 @@ export function Dialog({
   footer?: ReactNode | ((close: () => void) => ReactNode);
   width?: number;
   dismissible?: boolean;
+  canClose?(): boolean;
 }) {
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
@@ -48,7 +51,7 @@ export function Dialog({
   }, [attachToastTarget]);
 
   const requestClose = useCallback(() => {
-    if (!dismissible || closingRef.current) return;
+    if (!dismissible || closingRef.current || canClose?.() === false) return;
     closingRef.current = true;
     if (reducedMotion()) {
       onCloseRef.current();
@@ -56,7 +59,7 @@ export function Dialog({
     }
     setClosing(true);
     timer.current = setTimeout(() => onCloseRef.current(), EXIT_MS);
-  }, [dismissible]);
+  }, [canClose, dismissible]);
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -86,7 +89,11 @@ export function Dialog({
         className="pr-scrim flex min-h-full items-start justify-center bg-scrim px-4 pt-[10dvh] pb-4 sm:px-6"
         data-closing={closing || undefined}
         onMouseDown={(event) => {
-          if (event.target === event.currentTarget) requestClose();
+          if (event.target !== event.currentTarget) return;
+          // The guard may move focus to a confirmation control during this event.
+          // Don't let the backdrop's default mouse-down action steal it afterward.
+          event.preventDefault();
+          requestClose();
         }}
       >
         <div

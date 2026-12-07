@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import type { FigureSpec } from '../../shared/figure-spec';
 import { inputCls } from '../components/Dialog';
 import { Switch } from './controls';
@@ -8,19 +8,21 @@ type Table = Extract<FigureSpec, { kind: 'table' }>;
 const numberText = (n: number) => n !== 0 && (Math.abs(n) < 1e-3 || Math.abs(n) >= 1e6) ? n.toExponential(2) : Number(n.toPrecision(4)).toLocaleString();
 
 export function CompareWidget({ spec }: { spec: Compare }) {
+  const baselineId = useId();
   const [baseline, setBaseline] = useState(0);
   return (
     <div className="space-y-4 text-[12.5px]">
-      <label className="flex items-center gap-2">기준 조건
-        <select className="pr-input w-auto min-h-[26px] py-0.5" value={baseline} onChange={(e) => setBaseline(Number(e.target.value))}>
+      <div className="flex items-center gap-2">
+        <label htmlFor={baselineId}>기준 조건</label>
+        <select id={baselineId} className="pr-input w-auto min-h-[26px] py-0.5" value={baseline} onChange={(e) => setBaseline(Number(e.target.value))}>
           {spec.conditions.map((condition, i) => <option key={i} value={i}>{condition}</option>)}
         </select>
-      </label>
+      </div>
       {spec.metrics.map((metric, mi) => {
         const nums = metric.values.filter((v): v is number => v !== null);
         const maxMagnitude = Math.max(...nums.map(Math.abs), 0);
         const best = metric.higherIsBetter === undefined || !nums.length ? null : metric.higherIsBetter ? Math.max(...nums) : Math.min(...nums);
-        const reference = metric.values[baseline];
+        const reference = metric.values[baseline] ?? null;
         const hasNegative = nums.some((v) => v < 0);
         return (
           <div key={mi} className="space-y-1">

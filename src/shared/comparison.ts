@@ -75,9 +75,14 @@ export function validateComparisonGeneration(raw: unknown, papers: ComparisonInp
   });
 }
 
+/** The same minimum used for comparison selection, exposed for preflight readiness. */
+export function hasComparisonBodyText(text: string): boolean {
+  return /\S(?:\s*\S){11}/.test(text);
+}
+
 /** Bounded PDF-only source selection: coverage samples plus method/results/limitation passages. */
 export function selectComparisonBlocks(blocks: ComparisonBlock[], maxChars = 24000): ComparisonBlock[] {
-  const eligible = blocks.filter((b) => !b.isRef && b.text.replace(/\s/g, '').length >= 12);
+  const eligible = blocks.filter((b) => !b.isRef && hasComparisonBodyText(b.text));
   if (eligible.reduce((n, b) => n + b.text.length, 0) <= maxChars) return eligible;
   const chosen = new Set<number>();
   const order: number[] = [];

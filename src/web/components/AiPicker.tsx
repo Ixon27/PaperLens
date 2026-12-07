@@ -221,6 +221,7 @@ export function AiPicker() {
       }}
       onKeyDown={(event) => {
         if (!open || event.key !== 'Escape') return;
+        event.preventDefault();
         event.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();

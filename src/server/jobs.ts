@@ -220,8 +220,12 @@ export function subscribeJob(id: string, onEvent: Listener): { unsubscribe(): vo
 export function latestJobs(paperId: string): JobRow[] {
   return db
     .prepare(
-      `SELECT * FROM jobs j WHERE paper_id=? AND created_at = (SELECT MAX(created_at) FROM jobs WHERE paper_id=j.paper_id AND kind=j.kind)
-       ORDER BY created_at DESC`,
+      `SELECT * FROM jobs WHERE rowid IN (
+         SELECT id FROM (
+           SELECT rowid AS id, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY created_at DESC, rowid DESC) AS rank
+           FROM jobs WHERE paper_id=?
+         ) WHERE rank=1
+       ) ORDER BY created_at DESC, rowid DESC`,
     )
     .all(paperId) as unknown as JobRow[];
 }

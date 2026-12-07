@@ -1,5 +1,5 @@
 import { ChartScatter, GripVertical, MessageCircleMore, Minimize2, Sparkles, Trash2 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { api } from '../api';
 import { ChatBubble } from '../components/ChatBubbles';
 import { ChatComposer } from '../components/ChatComposer';
@@ -7,6 +7,7 @@ import { ChatModelPicker } from '../components/ChatModelPicker';
 import { smallBtnCls, smallIconBtnCls, solidDangerBtnCls } from '../components/Dialog';
 import { Spinner } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
+import { formatMadeBy } from '../components/ModelBadge';
 import { useToast } from '../components/Toast';
 import { parseCard } from '../explain-card';
 import { useThreadChat } from '../state/useThreadChat';
@@ -46,9 +47,9 @@ export function ExplainCard({
   /** Minimized: kept mounted so a running answer keeps streaming. */
   hidden: boolean;
   /** `left`/`top` inside the PDF scroll content. */
-  style: CSSProperties;
+  style: { left: number; top: number };
   size: CardSize;
-  /** The page width minus margins. */
+  /** Maximum width available inside the PDF viewport and page. */
   maxWidth: number;
   viewport: HTMLElement;
   onResize(size: CardSize): void;
@@ -100,6 +101,7 @@ export function ExplainCard({
 
   const answerIdx = items.findIndex((m) => m.role === 'assistant');
   const answer = answerIdx >= 0 ? items[answerIdx] : undefined;
+  const source = items.find((m) => m.role === 'user' && m.action === 'card');
   const saved = Boolean(answer && !answer.streaming && !answer.error);
 
   // Before paint, so a new card never flashes its failure state.
@@ -114,6 +116,8 @@ export function ExplainCard({
     if (hidden) {
       dragRef.current = null;
       setPosition(null);
+    } else {
+      cardRef.current?.focus({ preventScroll: true });
     }
   }, [hidden]);
 
@@ -240,15 +244,20 @@ export function ExplainCard({
 
   const failed = loaded && !busy && !saved;
   const followUps = answerIdx >= 0 ? items.slice(answerIdx + 1) : [];
+  const width = Math.min(shown.w, maxWidth);
+  const leftEdge = viewport.scrollLeft + 8;
+  const left = clamp(position?.left ?? style.left, leftEdge, Math.max(leftEdge, viewport.scrollLeft + viewport.clientWidth - width - 8));
 
   return (
     <div
+      id={`pdf-explanation-${id}`}
       ref={cardRef}
       role="dialog"
       aria-label={`설명: ${title}`}
+      tabIndex={-1}
       hidden={hidden}
-      className="pr-tip absolute flex flex-col overflow-hidden rounded-2xl border border-line bg-raised shadow-pop"
-      style={{ ...style, ...position, width: shown.w, height: shown.h, maxHeight: Math.max(0, Math.min(viewport.clientHeight, window.innerHeight) - 16) }}
+      className="pr-explain-card pr-tip absolute flex flex-col overflow-hidden rounded-2xl border border-line bg-raised shadow-pop"
+      style={{ left, top: position?.top ?? style.top, width, height: shown.h, maxHeight: Math.max(0, viewport.clientHeight - 16) }}
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
@@ -259,7 +268,7 @@ export function ExplainCard({
       }}
     >
       <div
-        className="flex h-11 shrink-0 cursor-grab touch-none select-none items-center gap-2 border-b border-line px-3 active:cursor-grabbing"
+        className="pr-explain-header flex h-11 shrink-0 cursor-grab touch-none select-none items-center gap-2 border-b border-line px-3 active:cursor-grabbing"
         onPointerDown={onHeaderDown}
         onPointerMove={onHeaderMove}
         onPointerUp={endDrag}
@@ -284,7 +293,7 @@ export function ExplainCard({
       </div>
 
       {confirming && (
-        <div role="alertdialog" aria-label="설명 삭제" className="pr-pop absolute top-12 right-2 z-10 w-[280px] rounded-xl border border-line bg-raised p-3 shadow-pop">
+        <div role="alertdialog" aria-label="설명 삭제" className="pr-explain-confirm pr-pop absolute top-12 right-2 z-10 w-[280px] max-w-[calc(100%-16px)] rounded-xl border border-line bg-raised p-3 shadow-pop">
           <p className="text-[13.5px] font-semibold text-fg">설명을 영구 삭제할까요?</p>
           <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">잠시 숨기려면 옆에 있는 최소화 버튼을 사용하세요.</p>
           <label className="mt-2.5 flex items-center gap-2 text-[12.5px] text-fg">
@@ -304,7 +313,7 @@ export function ExplainCard({
 
       <div
         ref={bodyRef}
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
+        className="pr-explain-body min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 [overflow-wrap:anywhere]"
         onScroll={(e) => {
           const el = e.currentTarget;
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
@@ -314,6 +323,23 @@ export function ExplainCard({
           <Spinner text="불러오는 중…" />
         ) : (
           <>
+            {saved && (
+              <div className="mb-3 rounded-lg bg-sunken px-2.5 py-2 text-[11.5px] text-fg-muted">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-medium text-fg">첫 설명 출처</span>
+                  <button className="rounded text-accent underline-offset-2 hover:underline" onClick={() => jumpToPage(source?.page ?? explanation.anchor.page)}>
+                    원문 {source?.page ?? explanation.anchor.page}쪽
+                  </button>
+                </div>
+                {source?.quote && (
+                  <details className="mt-1">
+                    <summary className="cursor-pointer">사용한 원문 인용</summary>
+                    <blockquote className="mt-1 whitespace-pre-wrap">{source.quote}</blockquote>
+                  </details>
+                )}
+                <p className="mt-1">첫 설명 모델 · {answer?.by ? formatMadeBy(answer.by) : '기록 없음'}</p>
+              </div>
+            )}
             {answer &&
               (answer.content ? (
                 <CardAnswer md={answer.content} busy={busy} onAsk={ask} />
@@ -341,6 +367,7 @@ export function ExplainCard({
       </div>
 
       <div className="shrink-0 border-t border-line p-2">
+        <p id={`pdf-next-model-${id}`} className="mb-1 px-1 text-[11px] text-fg-muted">다음 요청 모델</p>
         <ChatComposer
           className="rounded-xl border border-line bg-surface px-2.5 pt-1.5 pb-1.5 transition-colors focus-within:border-line-strong"
           textareaClassName="max-h-28"
@@ -350,7 +377,11 @@ export function ExplainCard({
           disabled={!saved}
           onSubmit={ask}
           onStop={chat.stop}
-          picker={<ChatModelPicker placement="up" value={explanation.model} disabled={busy} onChange={(m) => void changeModel(m)} />}
+          picker={
+            <div className="min-w-0" role="group" aria-labelledby={`pdf-next-model-${id}`}>
+              <ChatModelPicker placement="up" value={explanation.model} disabled={busy} onChange={(m) => void changeModel(m)} />
+            </div>
+          }
         />
       </div>
 

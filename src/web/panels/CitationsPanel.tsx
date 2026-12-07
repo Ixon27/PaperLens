@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { smallBtnCls, smallPrimaryBtnCls } from '../components/Dialog';
-import { JobBar } from '../components/JobBar';
+import { isCancelled, JobBar } from '../components/JobBar';
 import { ModelBadge } from '../components/ModelBadge';
 import { LibraryButton, RefCard, useImportPaper, type RefEntryDto, type WorkSummaryDto } from '../pdf/CitationPopover';
 import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import type { MadeBy } from '../../shared/models';
+import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
+import { useResultData } from './useResultData';
 
 type Source = 'related' | 'recentCiting' | 'topCiting' | 'topic';
 
@@ -94,7 +96,7 @@ function Group({ title, rows, failed }: { title: string; rows: RelatedRow[]; fai
 function RelatedSection({ paperId }: { paperId: string }) {
   const [data, setData] = useState<RelatedDto | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; refresh: boolean } | null>(null);
 
   const load = useCallback(
     async (refresh: boolean) => {
@@ -103,7 +105,7 @@ function RelatedSection({ paperId }: { paperId: string }) {
       try {
         setData(await api<RelatedDto>(`/api/papers/${paperId}/related${refresh ? '?refresh=1' : ''}`));
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError({ message: e instanceof Error ? e.message : String(e), refresh });
       } finally {
         setLoading(false);
       }
@@ -130,7 +132,7 @@ function RelatedSection({ paperId }: { paperId: string }) {
           새로고침
         </button>
       </div>
-      {error && <div className="mb-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12.5px] text-danger">{error}</div>}
+      {error && <ResultLoadFeedback label="관련 논문" error={error.message} loading={false} reload={() => void load(error.refresh)} />}
       {data && (
         <>
           <Group title="비슷한 논문" rows={data.related.map(fromOpenAlex)} failed={failed('related')} />
@@ -155,22 +157,28 @@ function RelatedSection({ paperId }: { paperId: string }) {
 }
 
 function ReferencesSection({ paperId }: { paperId: string }) {
-  const [entries, setEntries] = useState<RefEntryDto[] | null | undefined>(undefined);
-  const [by, setBy] = useState<MadeBy | null>(null);
-  const load = useCallback(async () => {
-    const r = await api<{ entries: RefEntryDto[] | null; by: MadeBy | null }>(`/api/papers/${paperId}/references`);
-    setEntries(r.entries);
-    setBy(r.by);
-  }, [paperId]);
-  const job = useJob('references', { onFinish: () => void load() });
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const [starting, setStarting] = useState(false);
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const read = useCallback((signal: AbortSignal) =>
+    api<{ entries: RefEntryDto[] | null; by: MadeBy | null }>(`/api/papers/${paperId}/references`, { signal }), [paperId]);
+  const result = useResultData(read);
+  const entries = result.data?.entries;
+  const job = useJob('references', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
+  const canGenerate = result.data !== undefined && !result.loading && result.error === null && job.loaded && !job.running && !starting;
+  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
 
   const start = async () => {
-    const r = await api<{ jobId: string }>(`/api/papers/${paperId}/references`, { method: 'POST' });
-    job.attach(r.jobId);
+    if (!canGenerate) return;
+    setStarting(true);
+    setGenerationError(null);
+    try {
+      const r = await api<{ jobId: string }>(`/api/papers/${paperId}/references`, { method: 'POST' });
+      job.attach(r.jobId);
+    } catch (error) {
+      setGenerationError((error as Error).message);
+    } finally {
+      setStarting(false);
+    }
   };
 
   return (
@@ -178,15 +186,18 @@ function ReferencesSection({ paperId }: { paperId: string }) {
       <div className="mb-2 flex items-center gap-2">
         <h3 className="text-[13px] font-semibold text-fg">참고문헌{entries ? ` (${entries.length})` : ''}</h3>
         <span className="ml-auto min-w-0">
-          <ModelBadge by={by} />
+          <ModelBadge by={result.data?.by ?? null} />
         </span>
       </div>
-      {entries === null && !job.running && (
-        <button className={`mb-2 ${smallPrimaryBtnCls}`} onClick={() => void start()}>
-          참고문헌 추출
+      {(entries === null || generationFailed) && !job.running && (
+        <button className={`mb-2 ${smallPrimaryBtnCls}`} disabled={!canGenerate} onClick={() => void start()}>
+          {starting ? '요청 중…' : generationFailed ? '다시 생성' : '참고문헌 추출'}
         </button>
       )}
-      {entries === null && <JobBar job={job.job} onCancel={() => void job.cancel()} />}
+      {generationError ? <p role="alert" className="text-[13px] text-danger">참고문헌 추출 실패: {generationError}</p>
+        : <JobBar job={job.job} onCancel={() => void job.cancel()} label="참고문헌 추출 중…" />}
+      <ResultLoadFeedback label="참고문헌" loading={result.loading} error={result.error} reload={result.reload} />
+      <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
       {entries && entries.length === 0 && <div className="text-[12px] text-fg-dim">추출된 참고문헌이 없습니다</div>}
       {entries && entries.length > 0 && (
         <div className="flex flex-col gap-1.5">
@@ -203,8 +214,8 @@ export function CitationsPanel() {
   const { paper } = usePaper();
   return (
     <div className="p-3">
-      <ReferencesSection paperId={paper.id} />
-      <RelatedSection paperId={paper.id} />
+      <ReferencesSection key={paper.id} paperId={paper.id} />
+      <RelatedSection key={paper.id} paperId={paper.id} />
     </div>
   );
 }

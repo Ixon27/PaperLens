@@ -3,52 +3,43 @@ import { QUIZ_BATCH_SIZE, type QuizBatch, type QuizResponse, type QuizSource } f
 import { api } from '../api';
 import { AiUsageNotice } from '../components/AiUsageNotice';
 import { inputCls, primaryBtnCls, smallBtnCls } from '../components/Dialog';
-import { JobBar, Spinner } from '../components/JobBar';
+import { isCancelled, JobBar } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
+import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
+import { useResultData } from './useResultData';
 
 export function QuizPanel() {
   const { paper, blocks } = usePaper();
-  const [data, setData] = useState<QuizResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [generationError, setGenerationError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [batchId, setBatchId] = useState<string | null>(null);
-  const load = useCallback(async () => {
-    try {
-      const response = await api<QuizResponse>(`/api/papers/${paper.id}/quiz`);
-      setData(response);
-      setError(null);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoaded(true);
-    }
-  }, [paper.id]);
+  const read = useCallback((signal: AbortSignal) => api<QuizResponse>(`/api/papers/${paper.id}/quiz`, { signal }), [paper.id]);
+  const result = useResultData(read);
   useEffect(() => {
-    setData(null);
-    setLoaded(false);
-    setError(null);
+    setGenerationError(null);
     setBatchId(null);
-    void load();
-  }, [load]);
-  const job = useJob('quiz', { onFinish: () => void load() });
-  const batches = data?.quiz?.batches ?? [];
+  }, [paper.id]);
+  const job = useJob('quiz', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
+  const batches = result.data?.quiz?.batches ?? [];
   const selected = batches.find((b) => b.id === batchId) ?? batches.at(-1);
   // Keep the current questions and local choices visible while adding another batch.
   useEffect(() => { if (selected && batchId === null) setBatchId(selected.id); }, [selected, batchId]);
   const hasText = blocks?.some((b) => !b.isRef && b.text.replace(/\s/g, '').length >= 12) ?? false;
+  const canGenerate = result.data !== undefined && !result.loading && result.error === null && job.loaded && hasText && !starting && !job.running;
+  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
   const generate = async () => {
+    if (!canGenerate) return;
     setStarting(true);
-    setError(null);
+    setGenerationError(null);
     try {
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/quiz`, { method: 'POST' });
       job.attach(jobId);
     } catch (e) {
-      setError((e as Error).message);
+      setGenerationError((e as Error).message);
     } finally {
       setStarting(false);
     }
@@ -65,17 +56,18 @@ export function QuizPanel() {
             {batches.map((b, i) => <option key={b.id} value={b.id}>{i + 1}차 · 10문항 · {b.createdAt.slice(0, 10)}</option>)}
           </select>
         </label>}
-        <button className={batches.length ? smallBtnCls : primaryBtnCls} disabled={!loaded || !job.loaded || !hasText || starting || job.running || !!error} onClick={() => void generate()}>
-          {starting ? '요청 중…' : batches.length ? '추가 10문항 만들기' : '10문항 만들기'}
+        <button className={batches.length ? smallBtnCls : primaryBtnCls} disabled={!canGenerate} onClick={() => void generate()}>
+          {starting ? '요청 중…' : generationFailed ? '다시 생성' : batches.length ? '추가 10문항 만들기' : '10문항 만들기'}
         </button>
         {batches.length > 0 && <span className="text-[12px] text-fg-muted">누적 {batches.length * QUIZ_BATCH_SIZE}문항</span>}
       </div>
-      <JobBar job={job.job} onCancel={() => void job.cancel()} label="퀴즈 10문항 생성 중…" />
+      {generationError ? <p role="alert" className="text-[13px] text-danger">퀴즈 생성 실패: {generationError}</p>
+        : <JobBar job={job.job} onCancel={() => void job.cancel()} label="퀴즈 10문항 생성 중…" />}
+      <ResultLoadFeedback label="퀴즈" loading={result.loading} error={result.error} reload={result.reload} />
+      <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
     </div>
-    {!loaded && <div className="p-3"><Spinner text="퀴즈 불러오는 중…" /></div>}
-    {error && <div role="alert" className="p-3 text-[13px] text-danger">{error} <button className={smallBtnCls} onClick={() => void load()}>다시 불러오기</button></div>}
-    {loaded && !hasText && <p className="p-3 text-[13px] text-fg-muted">퀴즈를 만들 PDF 본문이 없습니다. 본문을 불러온 뒤 다시 시도하세요.</p>}
-    {loaded && !selected && !error && hasText && !job.running && <p className="p-4 text-[13px] text-fg-muted">논문 원문에 근거한 10문항을 만듭니다. 새 묶음을 추가해도 이전 문항은 보관됩니다.</p>}
+    {result.data && !hasText && <p className="p-3 text-[13px] text-fg-muted">퀴즈를 만들 PDF 본문이 없습니다. 본문을 불러온 뒤 다시 시도하세요.</p>}
+    {canGenerate && !selected && !generationFailed && <p className="p-4 text-[13px] text-fg-muted">논문 원문에 근거한 10문항을 만듭니다. 새 묶음을 추가해도 이전 문항은 보관됩니다.</p>}
     {selected && <QuizBatchView key={`${paper.id}:${selected.id}`} batch={selected} />}
   </div>;
 }

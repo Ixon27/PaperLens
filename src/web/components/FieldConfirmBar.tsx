@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { FIELDS, FIELD_LABELS, type FieldId } from '../../shared/fields';
 import type { EngineId } from '../../shared/models';
@@ -28,36 +28,30 @@ export function FieldConfirmBar() {
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  // Once per opening of the paper: leaving and reopening it tries again (e.g. after usage refills).
-  const attempted = useRef(false);
   const canDetect = !!paper.abstract?.trim() || paper.status.blockCount > 0;
 
   useEffect(() => {
     setChoice(paper.fieldSuggested ?? '');
   }, [paper.id, paper.fieldSuggested]);
 
-  useEffect(() => {
-    if (paper.fieldSuggested || !canDetect || attempted.current) return;
-    attempted.current = true;
+  const suggest = async () => {
     setState('detecting');
-    void (async () => {
-      try {
-        const result = await api<FieldSuggestion>(`/api/papers/${paper.id}/field/suggest`, { method: 'POST' });
-        const skip = result.skipped[0];
-        if (skip && result.engine) setFallbackNote(`${engineLabel(skip.engine)}는 ${SKIP_REASONS[skip.reason]} ${engineLabel(result.engine)}로 판별했습니다.`);
-        await reloadPaper();
-        if (result.suggested === null) {
-          setError('분야를 판별하지 못했습니다');
-          setState('failed');
-        } else {
-          setState('idle');
-        }
-      } catch (e) {
-        setError((e as Error).message);
+    setError('');
+    setFallbackNote('');
+    try {
+      const result = await api<FieldSuggestion>(`/api/papers/${paper.id}/field/suggest`, { method: 'POST' });
+      const skip = result.skipped[0];
+      if (skip && result.engine) setFallbackNote(`${engineLabel(skip.engine)}는 ${SKIP_REASONS[skip.reason]} ${engineLabel(result.engine)}로 판별했습니다.`);
+      await reloadPaper();
+      if (result.suggested === null) {
+        setError('분야를 판별하지 못했습니다');
         setState('failed');
-      }
-    })();
-  }, [paper.id, paper.fieldSuggested, canDetect, reloadPaper]);
+      } else setState('idle');
+    } catch (e) {
+      setError((e as Error).message);
+      setState('failed');
+    }
+  };
 
   const confirm = async () => {
     if (!choice) return;
@@ -74,8 +68,8 @@ export function FieldConfirmBar() {
     }
   };
 
-  const status = state === 'detecting' ? '분야 판별 중…'
-    : state === 'failed' ? '자동 판별 실패'
+  const status = state === 'detecting' ? '분야 추천 중…'
+    : state === 'failed' ? '분야 추천 실패'
     : paper.fieldSuggested ? '추천 분야 확인'
     : '분야 미정';
 
@@ -90,9 +84,12 @@ export function FieldConfirmBar() {
         <button className={smallBtnCls} disabled={!choice || saving} aria-describedby="reader-field-ai" onClick={() => void confirm()}>
           {saving ? '저장 중…' : '확인'}
         </button>
+        {!paper.fieldSuggested && canDetect && <button className="reader-button" disabled={state === 'detecting' || saving} onClick={() => void suggest()}>
+          {state === 'failed' ? 'AI 추천 다시 시도' : 'AI로 분야 추천'}
+        </button>}
       </div>
       <div className="flex flex-wrap items-center gap-x-1">
-        <p id="reader-field-ai" className="text-fg-muted">자동 판별·요약 등에 AI 사용량이 들 수 있습니다.</p>
+        <p id="reader-field-ai" className="text-fg-muted">분야를 고르지 않아도 읽을 수 있습니다.</p>
         <button
           className="reader-button"
           aria-expanded={detailsOpen}
@@ -110,13 +107,13 @@ export function FieldConfirmBar() {
             {state === 'failed' && (
               <>
                 <p className="text-danger">{error}</p>
-                <p>분야를 직접 고르거나, 나중에 이 논문을 다시 열면 자동으로 다시 판별합니다.</p>
+                <p>분야를 직접 고르거나 AI 추천을 다시 시도할 수 있습니다.</p>
               </>
             )}
-            {!canDetect && <p>본문을 불러오면 분야를 자동으로 판별합니다. 직접 골라도 됩니다.</p>}
+            {!canDetect && <p>초록이나 본문이 있으면 AI 추천을 요청할 수 있습니다.</p>}
             {fallbackNote && <p>{fallbackNote}</p>}
             <p>분야에 따라 번역 용어, 핵심 용어, 심층 분석 작성 틀, 그림 위젯 추천이 달라집니다.</p>
-            <AiUsageNotice profile="quick" detail="분야 자동 판별과 분야 확인 후 저장된 결과가 없는 요약·핵심 용어 자동 생성에 AI 사용량이 들 수 있습니다." />
+            <AiUsageNotice profile="quick" detail="AI로 분야를 추천받거나 요약·토론에서 요약과 핵심 용어를 새로 만들 때 사용량이 듭니다." />
           </>
         )}
       </div>

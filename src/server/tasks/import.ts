@@ -13,7 +13,7 @@ import * as crossref from '../services/crossref';
 import { getBuffer } from '../services/http';
 import * as openalex from '../services/openalex';
 import * as unpaywall from '../services/unpaywall';
-import { assignImportedPaper, folderInput, survivingFolderId } from '../folders';
+import { assignImportedPaper, folderInput, survivingFolderId, type ImportedPaperAssignment } from '../folders';
 
 export type ImportInput = { kind: 'doi'; doi: string } | { kind: 'arxiv'; id: string } | { kind: 'openalex'; id: string };
 
@@ -78,9 +78,10 @@ interface NewPaper {
   folderId?: string | null;
 }
 
-function insertPaper(p: NewPaper): string {
+function insertPaper(p: NewPaper) {
   const id = nanoid(10);
   const t = now();
+  const folderId = survivingFolderId(p.folderId);
   db.prepare(
     `INSERT INTO papers(id,title,authors,year,journal,volume,issue,pages,doi,arxiv_id,openalex_id,pmid,pmcid,abstract,field,folder_id,created_at,updated_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -100,12 +101,12 @@ function insertPaper(p: NewPaper): string {
     p.pmcid ?? null,
     p.abstract ?? null,
     p.field ?? null,
-    survivingFolderId(p.folderId),
+    folderId,
     t,
     t,
   );
   refreshFts(id);
-  return id;
+  return { paperId: id, folderId };
 }
 
 /** Split "Ashish Vaswani" into {family:"Vaswani", given:"Ashish"}. */
@@ -251,10 +252,10 @@ export function paperIdByOpenAlex(id: string | null | undefined): string | null 
 }
 
 
-function duplicateResult(paperId: string, folderId?: string | null): ImportResult {
-  assignImportedPaper(paperId, folderId);
+function duplicateResult(paperId: string, folderId?: string | null): LibraryImportResult {
+  const assignment = assignImportedPaper(paperId, folderId);
   const job = activeJob(paperId, 'import');
-  return { paperId, duplicate: true, ...(job ? { jobId: job.id } : {}) };
+  return { paperId, duplicate: true, ...assignment, ...(job ? { jobId: job.id } : {}) };
 }
 
 /**
@@ -357,15 +358,15 @@ export function retryPaperPdf(paperId: string): ImportResult {
   return { paperId, duplicate: true, jobId };
 }
 
-
 export interface ImportResult {
   paperId: string;
   jobId?: string;
   duplicate?: boolean;
 }
+type LibraryImportResult = ImportResult & ImportedPaperAssignment;
 
 /** Metadata is stored synchronously; PDF retrieval and extraction run in a job. */
-export async function importFromInput(raw: string, field: FieldId | null, folderId?: string | null): Promise<ImportResult> {
+export async function importFromInput(raw: string, field: FieldId | null, folderId?: string | null): Promise<LibraryImportResult> {
   folderInput(folderId);
   const input = parseImportInput(raw);
   if (input.kind === 'openalex') {
@@ -377,9 +378,9 @@ export async function importFromInput(raw: string, field: FieldId | null, folder
     if (!s.title) throw new HttpError(404, '논문 제목을 찾지 못했습니다');
     const duplicate = (s.doi && paperIdByDoi(s.doi)) || paperIdByOpenAlex(s.openalexId);
     if (duplicate) return duplicateResult(duplicate, folderId);
-    const paperId = insertPaper({ title: s.title, authors: s.authors.map(splitName), year: s.year, journal: s.venue, abstract: s.abstract, doi: s.doi, openalex_id: s.openalexId, pmid: s.pmid, pmcid: s.pmcid, field, folderId });
-    const jobId = startJob(paperId, 'import', (ctx) => fetchOpenPdf(paperId, ctx, openAlexPdfUrls(work), s.doi, s.pmcid));
-    return { paperId, jobId };
+    const inserted = insertPaper({ title: s.title, authors: s.authors.map(splitName), year: s.year, journal: s.venue, abstract: s.abstract, doi: s.doi, openalex_id: s.openalexId, pmid: s.pmid, pmcid: s.pmcid, field, folderId });
+    const jobId = startJob(inserted.paperId, 'import', (ctx) => fetchOpenPdf(inserted.paperId, ctx, openAlexPdfUrls(work), s.doi, s.pmcid));
+    return { ...inserted, jobId };
   }
   const doi = input.kind === 'doi' ? input.doi : `10.48550/arxiv.${input.id}`.toLowerCase();
   const existing = paperIdByDoi(doi);
@@ -390,9 +391,9 @@ export async function importFromInput(raw: string, field: FieldId | null, folder
     if (!found) throw new HttpError(404, 'Crossref·OpenAlex에서 DOI를 찾지 못했습니다');
     const duplicate = paperIdByDoi(doi) ?? paperIdByOpenAlex(found.meta.openalex_id);
     if (duplicate) return duplicateResult(duplicate, folderId);
-    const paperId = insertPaper({ ...found.meta, field, folderId });
-    const jobId = startJob(paperId, 'import', (ctx) => fetchOpenPdf(paperId, ctx, found.pdfUrls, doi, found.meta.pmcid ?? null));
-    return { paperId, jobId };
+    const inserted = insertPaper({ ...found.meta, field, folderId });
+    const jobId = startJob(inserted.paperId, 'import', (ctx) => fetchOpenPdf(inserted.paperId, ctx, found.pdfUrls, doi, found.meta.pmcid ?? null));
+    return { ...inserted, jobId };
   }
 
   // arXiv: OpenAlex for metadata, arXiv API as fallback. The year comes from the arXiv id
@@ -417,13 +418,13 @@ export async function importFromInput(raw: string, field: FieldId | null, folder
   }
   const duplicate = paperIdByDoi(doi) ?? paperIdByOpenAlex(meta.openalex_id);
   if (duplicate) return duplicateResult(duplicate, folderId);
-  const paperId = insertPaper({ ...meta, doi, arxiv_id: id, field, folderId });
-  const jobId = startJob(paperId, 'import', (ctx) => fetchOpenPdf(paperId, ctx, [`https://arxiv.org/pdf/${id}`], doi, null));
-  return { paperId, jobId };
+  const inserted = insertPaper({ ...meta, doi, arxiv_id: id, field, folderId });
+  const jobId = startJob(inserted.paperId, 'import', (ctx) => fetchOpenPdf(inserted.paperId, ctx, [`https://arxiv.org/pdf/${id}`], doi, null));
+  return { ...inserted, jobId };
 }
 
 /** One uploaded PDF: detect DOI or arXiv ID on pages 1–2, then extract in a job. */
-export async function importUpload(fileName: string, data: Buffer, field: FieldId | null, folderId?: string | null): Promise<ImportResult & { name: string }> {
+export async function importUpload(fileName: string, data: Buffer, field: FieldId | null, folderId?: string | null): Promise<LibraryImportResult & { name: string }> {
   folderInput(folderId);
   if (data.subarray(0, 4).toString('latin1') !== '%PDF') throw new HttpError(400, `PDF 파일이 아닙니다: ${fileName}`);
   const tmp = join(PATHS.tmp, `upload-${nanoid()}.pdf`);
@@ -441,7 +442,7 @@ export async function importUpload(fileName: string, data: Buffer, field: FieldI
       return { name: fileName, ...duplicateResult(dup, folderId) };
     }
     // Reserve the DOI before the asynchronous enrichment job starts, so overlapping uploads dedupe.
-    const paperId = insertPaper({ title, doi, arxiv_id: arxivId, field, folderId });
+    const { paperId, folderId: assignedFolderId } = insertPaper({ title, doi, arxiv_id: arxivId, field, folderId });
     renameSync(tmp, pdfPath(paperId));
     const jobId = startJob(paperId, 'import', async (ctx) => {
       if (doi) {
@@ -456,7 +457,7 @@ export async function importUpload(fileName: string, data: Buffer, field: FieldI
       }
       await ingestPdf(paperId, ctx, extracted);
     });
-    return { name: fileName, paperId, jobId };
+    return { name: fileName, paperId, folderId: assignedFolderId, jobId };
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;

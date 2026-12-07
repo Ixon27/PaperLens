@@ -15,6 +15,8 @@ import { renderPageImage } from '../pdf/pageImage';
 import { usePaper } from '../state/paper';
 import { useViewer } from '../state/viewer';
 import type { BlockDto, JobDto } from '../types';
+import { ResultLoadFeedback } from './ResultFeedback';
+import { useResultData } from './useResultData';
 
 type Item = { anchor: string; spec: FigureSpec; imageUrl: string | null; by: MadeBy | null; updatedAt: string };
 type Marker = { id: string; anchor: ExplainAnchor; block: BlockDto };
@@ -24,8 +26,10 @@ export function FiguresPanel() {
   const { paper, blocks } = usePaper();
   const { utilsRef, scrollToBlock, jumpToPage, pdfMode, setPdfMode, figureFocus, takeFigureFocus } = useViewer();
   const toast = useToast();
-  const [items, setItems] = useState<Item[] | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const read = useCallback((signal: AbortSignal) => api<Response>(`/api/papers/${paper.id}/figures`, { signal }), [paper.id]);
+  const result = useResultData(read);
+  const items = result.data?.items;
+  const ready = items !== undefined && !result.loading && result.error === null;
   const [jobs, setJobs] = useState<Record<string, JobDto>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Record<string, FigureKind | 'auto'>>({});
@@ -45,7 +49,8 @@ export function FiguresPanel() {
     return result;
   }, [blocks]);
 
-  const loadRef = useRef<() => Promise<void>>(async () => {});
+  const reloadRef = useRef(result.reload);
+  reloadRef.current = result.reload;
   const attach = useCallback((anchor: string, jobId: string) => {
     const previous = subscriptions.current.get(anchor);
     if (previous?.id === jobId) return;
@@ -63,37 +68,27 @@ export function FiguresPanel() {
           const message = data && typeof data === 'object' && 'message' in data && typeof data.message === 'string'
             ? data.message : '그림 위젯을 만들지 못했습니다';
           if (message !== '취소됨') setErrors((old) => ({ ...old, [anchor]: message }));
+        } else {
+          reloadRef.current();
         }
-        void loadRef.current();
       }
     });
     subscriptions.current.set(anchor, { id: jobId, close });
   }, []);
-  const load = useCallback(async () => {
-    const current = generation.current;
-    try {
-      const result = await api<Response>(`/api/papers/${paper.id}/figures`);
-      if (current !== generation.current) return;
-      setLoadError(null);
-      setItems(result.items);
-      result.running.forEach(({ anchor, jobId }) => attach(anchor, jobId));
-    } catch (error) {
-      if (current === generation.current) setLoadError((error as Error).message);
-    }
-  }, [paper.id, attach]);
-  loadRef.current = load;
+  useEffect(() => {
+    result.data?.running.forEach(({ anchor, jobId }) => attach(anchor, jobId));
+  }, [result.data, attach]);
 
   useEffect(() => {
     generation.current++;
-    setItems(null); setLoadError(null); setJobs({}); setErrors({}); setSelected({}); setExpanded(new Set()); setStarting(new Set());
+    setJobs({}); setErrors({}); setSelected({}); setExpanded(new Set()); setStarting(new Set());
     startingRef.current.clear();
-    void load();
     return () => {
       generation.current++;
       subscriptions.current.forEach(({ close }) => close());
       subscriptions.current.clear();
     };
-  }, [paper.id, load]);
+  }, [paper.id]);
 
   const start = useCallback(async (marker: Marker, kind: FigureKind | 'auto') => {
     if (startingRef.current.has(marker.id) || subscriptions.current.has(marker.id)) return;
@@ -105,7 +100,7 @@ export function FiguresPanel() {
       const viewer = utilsRef.current?.getViewer();
       const imageDataUrl = viewer ? await renderPageImage(viewer, marker.anchor.page) : null;
       if (current !== generation.current) return;
-      if (!imageDataUrl) { toast('쪽 이미지를 만들지 못했습니다', { tone: 'error' }); return; }
+      if (!imageDataUrl) throw new Error('쪽 이미지를 만들지 못했습니다');
       const result = await api<{ jobId: string }>(`/api/papers/${paper.id}/figures`, { method: 'POST', json: { anchor: marker.anchor, imageDataUrl, kind: kind === 'auto' ? null : kind } });
       if (current === generation.current) attach(marker.id, result.jobId);
     } catch (error) {
@@ -113,25 +108,25 @@ export function FiguresPanel() {
     } finally {
       if (current === generation.current) { startingRef.current.delete(marker.id); setStarting(new Set(startingRef.current)); }
     }
-  }, [paper.id, utilsRef, toast, attach]);
+  }, [paper.id, utilsRef, attach]);
 
   useEffect(() => {
-    if (!figureFocus || !items || !blocks) return;
+    if (!figureFocus || !ready || !items || !blocks) return;
     const marker = markers.find((m) => m.id === figureFocus.anchor);
     if (!marker) return;
     takeFigureFocus(figureFocus.nonce);
     cards.current.get(marker.id)?.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
     if (figureFocus.autoStart && !items.some((item) => item.anchor === marker.id) && !subscriptions.current.has(marker.id)) void start(marker, 'auto');
-  }, [figureFocus, items, blocks, markers, start, takeFigureFocus]);
+  }, [figureFocus, ready, items, blocks, markers, start, takeFigureFocus]);
 
   const big = pdfMode === 'full-panel';
   return <div className="h-full overflow-y-auto p-4">
     <div className="mb-3 flex flex-wrap items-center gap-2"><h3 className="flex-1 font-medium text-fg">그림·표 {markers.length}개</h3><button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button></div>
     <p className="mb-4 text-[13px] text-fg-muted">그림마다 AI가 맞는 위젯을 골라 만지며 볼 수 있게 바꿉니다. 그림에서 읽은 값은 근사값으로 표시합니다.</p>
     <AiUsageNotice profile="heavy" requests={1} detail="그림 하나를 새로 만들 때의 기본 요청 수입니다." />
-    {loadError ? <div role="alert" className="text-sm text-danger">{loadError} <button className={smallBtnCls} onClick={() => void load()}>다시 불러오기</button></div>
-      : !items || !blocks ? <Spinner text="불러오는 중…" />
-      : markers.length === 0 ? <p className="text-[13px] text-fg-muted">인식된 그림·표 캡션이 없습니다. PDF에서 번호가 있는 그림·표 캡션이 추출되어야 위젯을 만들 수 있습니다.</p>
+    <ResultLoadFeedback label="그림 위젯" loading={result.loading || !blocks} error={result.error} reload={result.reload} />
+    {items && blocks && (markers.length === 0
+      ? <p className="text-[13px] text-fg-muted">인식된 그림·표 캡션이 없습니다. PDF에서 번호가 있는 그림·표 캡션이 추출되어야 위젯을 만들 수 있습니다.</p>
       : <div className="flex flex-col gap-3">{markers.map((marker) => {
       const item = items.find((entry) => entry.anchor === marker.id);
       const job = jobs[marker.id];
@@ -141,15 +136,15 @@ export function FiguresPanel() {
         <div className="flex items-center gap-2"><strong className="flex-1 text-sm text-fg">{captionLabel(marker.block.text)?.label}</strong><PageChip page={marker.anchor.page} onJump={jumpToPage} /></div>
         <button type="button" aria-expanded={open} className={`mt-2 w-full text-left text-[13px] text-fg-muted ${open ? '' : 'line-clamp-2'}`} onClick={() => setExpanded((old) => { const next = new Set(old); if (next.has(marker.id)) next.delete(marker.id); else next.add(marker.id); return next; })}>{marker.block.text}</button>
         <div className="my-3 flex flex-wrap items-center gap-2">
-          <select aria-label={`${captionLabel(marker.block.text)?.label ?? '그림'} 위젯 종류`} className="pr-input w-auto text-[12.5px]" value={kind} disabled={!!job || starting.has(marker.id)} onChange={(e) => setSelected((old) => ({ ...old, [marker.id]: e.target.value as FigureKind | 'auto' }))}><option value="auto">자동</option>{FIGURE_KIND_GROUPS.map((group) => <optgroup key={group.label} label={group.label}>{group.kinds.map((k) => <option key={k} value={k}>{FIGURE_KIND_LABELS[k]}</option>)}</optgroup>)}</select>
-          <button className={primaryBtnCls} disabled={!!job || starting.has(marker.id)} onClick={() => void start(marker, kind)}>{item ? '다시 만들기' : '인터랙티브로 만들기'}</button>
+          <select aria-label={`${captionLabel(marker.block.text)?.label ?? '그림'} 위젯 종류`} className="pr-input w-auto text-[12.5px]" value={kind} disabled={!ready || !!job || starting.has(marker.id)} onChange={(e) => setSelected((old) => ({ ...old, [marker.id]: e.target.value as FigureKind | 'auto' }))}><option value="auto">자동</option>{FIGURE_KIND_GROUPS.map((group) => <optgroup key={group.label} label={group.label}>{group.kinds.map((k) => <option key={k} value={k}>{FIGURE_KIND_LABELS[k]}</option>)}</optgroup>)}</select>
+          <button className={primaryBtnCls} disabled={!ready || !!job || starting.has(marker.id)} onClick={() => void start(marker, kind)}>{errors[marker.id] ? '다시 생성' : item ? '다시 만들기' : '인터랙티브로 만들기'}</button>
           <button className={smallBtnCls} onClick={() => scrollToBlock(marker.block)}>원본 보기</button>
         </div>
         {starting.has(marker.id) && <Spinner text="쪽 이미지 만드는 중…" />}
         {job && <JobBar job={job} onCancel={() => void api(`/api/jobs/${job.id}/cancel`, { method: 'POST' }).catch((error: Error) => toast(error.message, { tone: 'error' }))} />}
         {errors[marker.id] && <p role="alert" className="my-2 text-sm text-danger">{errors[marker.id]}</p>}
-        {item && <><FigureWidget spec={item.spec} imageUrl={item.imageUrl} /><div className="mt-2 flex items-center gap-2 text-xs text-fg-dim"><ModelBadge by={item.by} /><span>{item.updatedAt.slice(0, 10)}</span></div></>}
+        {item && <><FigureWidget key={`${item.updatedAt}:${item.imageUrl ?? ''}`} spec={item.spec} imageUrl={item.imageUrl} /><div className="mt-2 flex items-center gap-2 text-xs text-fg-dim"><ModelBadge by={item.by} /><span>{item.updatedAt.slice(0, 10)}</span></div></>}
       </div>;
-    })}</div>}
+    })}</div>)}
   </div>;
 }

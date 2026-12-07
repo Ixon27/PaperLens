@@ -3,62 +3,50 @@ import { PRESENTATION_MAX_MINUTES, PRESENTATION_MIN_MINUTES, presentationAnalysi
 import { api } from '../api';
 import { AiUsageNotice } from '../components/AiUsageNotice';
 import { inputCls, primaryBtnCls, smallBtnCls } from '../components/Dialog';
-import { JobBar, Spinner } from '../components/JobBar';
+import { isCancelled, JobBar } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
+import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
+import { useResultData } from './useResultData';
 
 export function PresentationPanel() {
   const { paper, blocks } = usePaper();
-  const [data, setData] = useState<PresentationResponse | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [duration, setDuration] = useState('10');
   const [starting, setStarting] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const load = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const response = await api<PresentationResponse>(`/api/papers/${paper.id}/presentation`, { signal });
-      if (signal?.aborted) return;
-      setData(response);
-      setLoadError(null);
-    } catch (e) {
-      if (!signal?.aborted) setLoadError((e as Error).message);
-    } finally {
-      if (!signal?.aborted) setLoaded(true);
-    }
-  }, [paper.id]);
+  const read = useCallback((signal: AbortSignal) => api<PresentationResponse>(`/api/papers/${paper.id}/presentation`, { signal }), [paper.id]);
+  const result = useResultData(read);
+  const data = result.data;
   useEffect(() => {
-    const controller = new AbortController();
-    setData(null);
-    setLoaded(false);
-    setLoadError(null);
-    setError(null);
+    setGenerationError(null);
+    setExportError(null);
     setDuration('10');
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
-  const job = useJob('presentation', { onFinish: () => void load() });
+  }, [paper.id]);
+  const job = useJob('presentation', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
   const content = data?.presentation;
   const minutes = Number(duration);
   const validDuration = duration.trim() !== '' && Number.isInteger(minutes) && minutes >= PRESENTATION_MIN_MINUTES && minutes <= PRESENTATION_MAX_MINUTES;
   const hasText = blocks?.some((b) => !b.isRef && b.kind !== 'aside' && b.text.replace(/\s/g, '').length >= 12) ?? false;
+  const canGenerate = data !== undefined && !result.loading && result.error === null && job.loaded && hasText && validDuration && !starting && !job.running;
+  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
   const generate = async () => {
-    if (!validDuration) return;
+    if (!canGenerate) return;
     setStarting(true);
-    setError(null);
+    setGenerationError(null);
     try {
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/presentation`, { method: 'POST', json: { durationMinutes: minutes } });
       job.attach(jobId);
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { setGenerationError((e as Error).message); }
     finally { setStarting(false); }
   };
   const download = async () => {
     setExporting(true);
-    setError(null);
+    setExportError(null);
     try {
       const response = await fetch(`/api/papers/${paper.id}/presentation/export`);
       if (!response.ok) {
@@ -77,7 +65,7 @@ export function PresentationPanel() {
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { setExportError((e as Error).message); }
     finally { setExporting(false); }
   };
   return <div className="flex min-h-full flex-col">
@@ -91,17 +79,18 @@ export function PresentationPanel() {
         <label className="space-y-1 text-[12px] text-fg-muted">발표 시간 (분)
           <input aria-label="발표 시간 (분)" type="number" min={PRESENTATION_MIN_MINUTES} max={PRESENTATION_MAX_MINUTES} step={1} className={`${inputCls} !w-24`} value={duration} disabled={starting || job.running} onChange={(e) => setDuration(e.target.value)} aria-invalid={!validDuration} />
         </label>
-        <button className={primaryBtnCls} disabled={!loaded || !job.loaded || !hasText || !validDuration || starting || job.running || !!loadError} onClick={() => void generate()}>{starting ? '요청 중…' : content ? '발표 자료 다시 만들기' : '발표 자료 만들기'}</button>
+        <button className={primaryBtnCls} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : generationFailed ? '다시 생성' : content ? '발표 자료 다시 만들기' : '발표 자료 만들기'}</button>
         {content && <button className={smallBtnCls} disabled={exporting} onClick={() => void download()}>{exporting ? '내보내는 중…' : '저장된 자료 Markdown 내보내기'}</button>}
       </div>
       {!validDuration && <p role="alert" className="text-[12px] text-danger">발표 시간은 {PRESENTATION_MIN_MINUTES}~{PRESENTATION_MAX_MINUTES}분 사이의 정수로 입력하세요.</p>}
-      <JobBar job={job.job} onCancel={() => void job.cancel()} label="발표 자료 생성 중…" />
-      {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
+      {generationError ? <p role="alert" className="text-[13px] text-danger">발표 자료 생성 실패: {generationError}</p>
+        : <JobBar job={job.job} onCancel={() => void job.cancel()} label="발표 자료 생성 중…" />}
+      {exportError && <p role="alert" className="text-[13px] text-danger">내보내기 실패: {exportError}</p>}
+      <ResultLoadFeedback label="발표 자료" loading={result.loading} error={result.error} reload={result.reload} />
+      <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
     </div>
-    {!loaded && <div className="p-3"><Spinner text="발표 자료 불러오는 중…" /></div>}
-    {loadError && <div role="alert" className="p-3 text-[13px] text-danger">{loadError} <button className={smallBtnCls} onClick={() => void load()}>다시 불러오기</button></div>}
-    {loaded && !hasText && <p className="p-3 text-[13px] text-fg-muted">발표 자료를 만들 PDF 본문이 없습니다. 본문을 불러온 뒤 다시 시도하세요.</p>}
-    {loaded && !content && !loadError && hasText && !job.running && <p className="p-4 text-[13px] text-fg-muted">발표 시간을 정해 시작하세요. 저장된 분석이 없거나 일부만 있어도 원문에 근거해 만들며 사용한 분석 상태를 기록합니다.</p>}
+    {data && !hasText && <p className="p-3 text-[13px] text-fg-muted">발표 자료를 만들 PDF 본문이 없습니다. 본문을 불러온 뒤 다시 시도하세요.</p>}
+    {canGenerate && !content && !generationFailed && <p className="p-4 text-[13px] text-fg-muted">발표 시간을 정해 시작하세요. 저장된 분석이 없거나 일부만 있어도 원문에 근거해 만들며 사용한 분석 상태를 기록합니다.</p>}
     {content && <PresentationView content={content} />}
   </div>;
 }

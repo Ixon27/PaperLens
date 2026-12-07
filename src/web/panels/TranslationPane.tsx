@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api';
 import { btnCls, chipCls, primaryBtnCls, smallPrimaryBtnCls } from '../components/Dialog';
@@ -7,6 +7,7 @@ import { isCancelled, JobBar } from '../components/JobBar';
 import { ModelBadge, formatMadeBy } from '../components/ModelBadge';
 import { TermCard } from '../components/TermCard';
 import { useToast } from '../components/Toast';
+import { readingPosition } from '../pdf/readingPosition';
 import { usePaper } from '../state/paper';
 import { useSyncHover, type SyncHover } from '../state/syncHover';
 import { useJob } from '../state/useJob';
@@ -16,7 +17,7 @@ import type { MadeBy } from '../../shared/models';
 
 const WHEEL_QUIET_MS = 800;
 
-const BLOCK_CLS = '[word-break:keep-all] [overflow-wrap:anywhere] cursor-pointer';
+const ACTION_CLS = 'shrink-0 rounded px-1.5 py-0.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg';
 const KIND_CLS: Record<BlockDto['kind'], string> = {
   heading: 'px-5 pt-3 pb-1 text-[15.5px] font-semibold leading-snug text-fg',
   body: 'px-5 py-1.5 text-[15px] leading-[1.85] text-fg',
@@ -32,24 +33,33 @@ const TranslatedBlock = memo(function TranslatedBlock({
   b,
   lit,
   onHover,
+  mixed,
   onOpen,
+  onReveal,
 }: {
   b: BlockDto;
   lit: Lit;
+  mixed: boolean;
   onHover(h: SyncHover | null): void;
   onOpen(b: BlockDto): void;
+  onReveal(b: BlockDto, s: KoSentence): void;
 }) {
+  const [compare, setCompare] = useState(false);
+  const paragraphClick = b.lines.length ? () => {
+    if (window.getSelection()?.isCollapsed) onOpen(b);
+  } : undefined;
+  const clickable = paragraphClick ? 'cursor-pointer' : '';
   let content;
   if (!b.ko) {
     content = (
-      <p className="px-5 py-1.5 text-[13px] text-fg-dim">
+      <p className={`px-5 py-1.5 text-[13px] text-fg-dim ${clickable}`} onClick={paragraphClick}>
         {b.text.slice(0, 120)}
         {b.text.length > 120 && '…'}
       </p>
     );
   } else if (b.koSentences) {
     content = (
-      <p className={KIND_CLS[b.kind]} onMouseLeave={() => onHover(null)}>
+      <p className={`${KIND_CLS[b.kind]} ${clickable}`} onClick={paragraphClick} onMouseLeave={() => onHover(null)}>
         {b.koSentences.map((s, i) => (
           <span key={i}>
             {i > 0 && ' '}
@@ -66,20 +76,54 @@ const TranslatedBlock = memo(function TranslatedBlock({
     );
   } else {
     content = (
-      <p className={KIND_CLS[b.kind]} title="원문과 문장 구분이 달라 문장 연결을 표시하지 않습니다.">
+      <p className={`${KIND_CLS[b.kind]} ${clickable}`} onClick={paragraphClick} title="원문과 문장 구분이 달라 문장 연결을 표시하지 않습니다.">
         {b.ko}
       </p>
     );
   }
   return (
-    <div data-block={b.idx} className={BLOCK_CLS} onClick={() => onOpen(b)}>
+    <div data-block={b.idx} className="[word-break:keep-all] [overflow-wrap:anywhere]">
       {content}
+      <div className="mx-5 mb-1 flex flex-wrap items-start gap-x-1.5">
+        {b.lines.length > 0 && <button type="button" className={ACTION_CLS} onClick={() => onOpen(b)}>원문에서 보기</button>}
+        {mixed && b.ko && (
+          <details className="min-w-0">
+            <summary className={`${ACTION_CLS} cursor-pointer`}>번역 모델</summary>
+            <p className="ml-1.5 pb-1 text-[11.5px] text-fg-muted">{b.by ? formatMadeBy(b.by) : '기록 없음'}</p>
+          </details>
+        )}
+      </div>
+      {b.ko && Boolean(b.koSentences?.length) && (
+        <details className="mx-5 mb-1" onToggle={(e) => setCompare(e.currentTarget.open)}>
+          <summary className={`${ACTION_CLS} w-fit max-w-full cursor-pointer`}>문장 비교</summary>
+          {compare && (
+            <ol className="my-1 divide-y divide-line rounded-lg border border-line bg-sunken">
+              {b.koSentences?.map((s, i) => (
+                <li key={i} className="space-y-1 px-2.5 py-2 text-[12.5px] leading-relaxed">
+                  <p className="text-fg-muted"><span className="mr-1.5 font-semibold">원문</span>{b.text.slice(s.start, s.end)}</p>
+                  <p className={`text-fg ${lit === i ? 'rounded bg-accent-soft' : ''}`}><span className="mr-1.5 font-semibold">번역</span>{s.ko}</p>
+                  {b.spans.some(([, , start, end]) => end > s.start && start < s.end) && (
+                    <button
+                      type="button"
+                      className={ACTION_CLS}
+                      onFocus={() => onHover({ block: b.idx, sentence: i, from: 'translation' })}
+                      onBlur={() => onHover(null)}
+                      onClick={() => onReveal(b, s)}
+                    >
+                      원문에서 보기<span className="sr-only"> · {i + 1}번째 문장</span>
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </details>
+      )}
     </div>
   );
 });
 
 const TERM_MAX = 80;
-const CARD_W = 340;
 
 /**
  * Selecting up to 80 characters in the translation offers 용어 설명; the explanation is saved to the
@@ -105,8 +149,9 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
       const rect = rects[rects.length - 1] ?? range.getBoundingClientRect();
       const start = range.startContainer;
       const blockEl = (start instanceof Element ? start : start.parentElement)?.closest('[data-block]');
-      const page = blockEl ? pageOfRef.current(Number(blockEl.getAttribute('data-block'))) : null;
-      setPick({ text, x: rect.right, top: rect.top, bottom: rect.bottom, page, open: false });
+      if (!blockEl) return;
+      const page = pageOfRef.current(Number(blockEl.getAttribute('data-block')));
+      setPick({ text, x: (rect.left + rect.right) / 2, top: rect.top, bottom: rect.bottom, page, open: false });
     };
     pane.addEventListener('mouseup', onMouseUp);
     return () => pane.removeEventListener('mouseup', onMouseUp);
@@ -132,16 +177,59 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
     };
   }, [pick, scrollRef]);
 
+  useLayoutEffect(() => {
+    const pane = scrollRef.current;
+    const pop = popRef.current;
+    if (!pick || !pane || !pop) return;
+    const place = () => {
+      const rect = pane.getBoundingClientRect();
+      const width = pane.clientWidth;
+      const height = pane.clientHeight;
+      pop.style.maxWidth = `${Math.max(0, width - 16)}px`;
+      pop.style.maxHeight = `${Math.max(0, height - 16)}px`;
+      const { left, top } = readingPosition(
+        { width, height },
+        { x: pick.x - rect.left, top: pick.top - rect.top, bottom: pick.bottom - rect.top },
+        { width: pop.offsetWidth, height: pop.offsetHeight },
+      );
+      pop.style.left = `${rect.left + left}px`;
+      pop.style.top = `${rect.top + top}px`;
+    };
+    const resize = new ResizeObserver(place);
+    resize.observe(pane);
+    resize.observe(pop);
+    window.addEventListener('resize', place);
+    place();
+    if (pick.open) pop.focus({ preventScroll: true });
+    return () => {
+      resize.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, [pick, scrollRef]);
+
+  const close = () => {
+    if (popRef.current?.contains(document.activeElement)) scrollRef.current?.focus({ preventScroll: true });
+    setPick(null);
+  };
+
   if (!pick) return null;
-  const left = Math.max(8, Math.min(pick.x - (pick.open ? CARD_W / 2 : 0), window.innerWidth - (pick.open ? CARD_W + 16 : 96)));
-  // Low on the screen, the card opens upward.
-  const pos: CSSProperties =
-    pick.open && pick.bottom > window.innerHeight * 0.6 ? { left, bottom: window.innerHeight - pick.top + 6 } : { left, top: pick.bottom + 6 };
   return createPortal(
-    <div ref={popRef} className="fixed z-[80]" style={pos}>
+    <div
+      ref={popRef}
+      role={pick.open ? 'dialog' : undefined}
+      aria-label={pick.open ? '용어 설명' : undefined}
+      tabIndex={pick.open ? -1 : undefined}
+      className={`fixed z-[80] overflow-auto overscroll-contain ${pick.open ? 'w-[340px]' : 'w-max'}`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        close();
+      }}
+    >
       {pick.open ? (
-        <div className="pr-tip rounded-xl border border-line bg-raised shadow-pop">
+        <div className="pr-reading-term pr-tip rounded-xl border border-line bg-raised shadow-pop">
           <TermCard paperId={paperId} term={pick.text} page={pick.page} />
+          <div className="flex justify-end px-2 pb-1"><button type="button" className={ACTION_CLS} onClick={close}>닫기</button></div>
         </div>
       ) : (
         <button className={`${smallPrimaryBtnCls} pr-tip shadow-pop`} onClick={() => setPick((p) => p && { ...p, open: true })}>
@@ -153,13 +241,70 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
   );
 }
 
+/** A direct keyboard path to the same lookup as the mouse selection shortcut. */
+function TermLookup({ paperId, page }: { paperId: string; page: number }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const [lookup, setLookup] = useState<{ term: string; page: number } | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const close = () => {
+    setOpen(false);
+    setText('');
+    setLookup(null);
+    trigger.current?.focus({ preventScroll: true });
+  };
+  useLayoutEffect(() => {
+    if (open) input.current?.focus({ preventScroll: true });
+  }, [open]);
+
+  return (
+    <>
+      <button ref={trigger} type="button" className={btnCls} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>용어 설명</button>
+      {open && (
+        <div
+          className="mt-1 max-h-[45vh] min-w-0 basis-full overflow-auto overscroll-contain rounded-xl border border-line bg-raised p-2"
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape') return;
+            event.stopPropagation();
+            close();
+          }}
+        >
+          <form className="flex flex-wrap items-center gap-1.5" onSubmit={(event) => {
+            event.preventDefault();
+            const term = text.replace(/\s+/g, ' ').trim();
+            if (term) setLookup({ term, page });
+          }}>
+            <input
+              ref={input}
+              className="pr-input min-w-0 flex-1 basis-32"
+              aria-label="설명할 용어"
+              placeholder="설명할 용어"
+              maxLength={TERM_MAX}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+              }}
+            />
+            <button type="submit" className={smallPrimaryBtnCls} disabled={!text.trim()}>찾기</button>
+            <button type="button" className={ACTION_CLS} onClick={close}>닫기</button>
+          </form>
+          {lookup && <div className="pr-reading-term mt-1"><TermCard paperId={paperId} term={lookup.term} page={lookup.page} /></div>}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function TranslationPane({ visible }: { visible: boolean }) {
   const { paper, blocks, setBlocks, reloadBlocks, reloadPaper } = usePaper();
-  const { currentPage, numPages, scrollToBlock } = useViewer();
+  const { currentPage, numPages, scrollToBlock, revealSource } = useViewer();
   const { hover, setHover, clearHover } = useSyncHover();
   const toast = useToast();
   const [sync, setSync] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
   const lastWheelRef = useRef(0);
 
   const job = useJob('translation', {
@@ -198,11 +343,19 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   const done = pages.reduce((n, [, list]) => n + list.filter((b) => b.ko).length, 0);
   const unaligned = pages.reduce((n, [, list]) => n + list.filter((b) => b.ko && (!b.koSentences?.length || !b.spans.length)).length, 0);
 
-  const models = useMemo(() => {
+  const { models, hasUnknown } = useMemo(() => {
     const seen = new Map<string, MadeBy>();
-    for (const b of blocks ?? []) if (b.ko && b.by) seen.set(JSON.stringify(b.by), b.by);
-    return [...seen.values()];
-  }, [blocks]);
+    let hasUnknown = false;
+    for (const [, list] of pages) {
+      for (const b of list) {
+        if (!b.ko) continue;
+        if (b.by) seen.set(formatMadeBy(b.by), b.by);
+        else hasUnknown = true;
+      }
+    }
+    return { models: [...seen.values()], hasUnknown };
+  }, [pages]);
+  const mixed = models.length > 1 || (models.length > 0 && hasUnknown);
 
   // Remember when the user last wheeled the pane.
   useEffect(() => {
@@ -219,7 +372,10 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   const activePage = visible && sync ? pages.findLast(([page]) => page <= currentPage)?.[0] : undefined;
   useEffect(() => {
     if (activePage === undefined || Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
-    scrollRef.current?.querySelector(`[data-page="${activePage}"]`)?.scrollIntoView({ block: 'start' });
+    const pane = scrollRef.current;
+    const section = pane?.querySelector(`[data-page="${activePage}"]`);
+    if (!pane || !section) return;
+    pane.scrollTop += section.getBoundingClientRect().top - pane.getBoundingClientRect().top - (headerRef.current?.offsetHeight ?? 0);
   }, [activePage]);
 
   /** Entering a sentence takes the hover; leaving clears it only if this pane set it. */
@@ -233,14 +389,17 @@ export function TranslationPane({ visible }: { visible: boolean }) {
 
   const onOpen = useCallback(
     (b: BlockDto) => {
-      // The end of a text selection is also a click; selecting must not jump the PDF.
-      if (!window.getSelection()?.isCollapsed) return;
       // The PDF scroll this causes must not yank the pane back to the page header.
       lastWheelRef.current = Date.now();
       scrollToBlock(b);
     },
     [scrollToBlock],
   );
+
+  const onReveal = useCallback((b: BlockDto, s: KoSentence) => {
+    lastWheelRef.current = Date.now();
+    revealSource(b, s.start, s.end);
+  }, [revealSource]);
 
   const start = async (force: boolean) => {
     if (force && !confirm('PDF 문단과 그림 설명을 다시 추출하고 기존 번역을 모두 교체합니다. 하이라이트와 메모는 유지됩니다. 선택한 모델로 여러 번 AI 요청하며 사용량이 발생할 수 있습니다. 다시 번역할까요?')) return;
@@ -266,9 +425,9 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   const pageOf = (idx: number) => blocks.find((b) => b.idx === idx)?.page ?? null;
 
   return (
-    <div ref={scrollRef} className="h-full overflow-y-auto pb-10">
+    <div ref={scrollRef} className="h-full overflow-y-auto pb-10" tabIndex={-1}>
       {visible && <TermPicker scrollRef={scrollRef} paperId={paper.id} pageOf={pageOf} />}
-      <div className="sticky top-0 z-10 border-b border-line bg-surface/85 px-4 py-2 backdrop-blur-md">
+      <div ref={headerRef} className="sticky top-0 z-10 border-b border-line bg-surface/85 px-4 py-2 backdrop-blur-md">
         <div className="flex flex-wrap items-center gap-2">
           {!job.running &&
             (done === 0 ? (
@@ -293,15 +452,11 @@ export function TranslationPane({ visible }: { visible: boolean }) {
                 문장 연결 없음 {unaligned}개
               </span>
             )}
-            {models.length === 1 ? (
-              <ModelBadge by={models[0]} />
-            ) : (
-              models.length > 1 && (
-                <span className="truncate text-[11px] text-fg-dim" title={models.map((m) => formatMadeBy(m)).join('\n')}>
-                  여러 모델
-                </span>
-              )
-            )}
+            {mixed ? (
+              <span className="truncate text-[11px] text-fg-dim" title={[...models.map(formatMadeBy), ...(hasUnknown ? ['기록 없음'] : [])].join('\n')}>
+                {models.length > 1 ? '여러 모델' : '일부 모델 기록 없음'}
+              </span>
+            ) : models.length === 1 ? <ModelBadge by={models[0]} /> : null}
           </span>
           <button
             className={`${chipCls(sync)} ml-auto shrink-0`}
@@ -311,6 +466,7 @@ export function TranslationPane({ visible }: { visible: boolean }) {
           >
             스크롤 연동
           </button>
+          <TermLookup paperId={paper.id} page={currentPage} />
         </div>
         {!job.running && <AiUsageNotice profile="quick" detail="번역 분량과 응답 형식에 따라 여러 번 요청합니다. 다시 번역은 기존 번역을 교체합니다." />}
         {unaligned > 0 && !job.running && (
@@ -337,7 +493,7 @@ export function TranslationPane({ visible }: { visible: boolean }) {
             <span className="h-px flex-1 bg-line" />
           </div>
           {list.map((b) => (
-            <TranslatedBlock key={b.idx} b={b} lit={litOf(b)} onHover={onHover} onOpen={onOpen} />
+            <TranslatedBlock key={b.idx} b={b} lit={litOf(b)} mixed={mixed} onHover={onHover} onOpen={onOpen} onReveal={onReveal} />
           ))}
         </section>
       ))}

@@ -145,15 +145,83 @@ describe('folder import contract', () => {
   it('preserves duplicate assignments when omitted and applies explicit destination or null', async () => {
     const folder = await create('Project');
     await move(['a'], folder.id);
-    expect(await importFromInput('10.1234/existing', null)).toMatchObject({ paperId: 'a', duplicate: true });
+    expect(await importFromInput('10.1234/existing', null)).toEqual({ paperId: 'a', folderId: folder.id, duplicate: true });
     expect(getPaper('a')?.folder_id).toBe(folder.id);
-    expect((await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: null })).status).toBe(200);
+    const cleared = await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: null });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({
+      paperId: 'a',
+      folderId: null,
+      move: { from: { id: folder.id, name: folder.name }, to: null, undoToken: expect.any(String) },
+    });
     expect(getPaper('a')?.folder_id).toBeNull();
     await importFromInput('10.1234/existing', null, folder.id);
     expect(getPaper('a')?.folder_id).toBe(folder.id);
     const response = await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: 'missing' });
     expect(response.status).toBe(404);
     expect(getPaper('a')?.folder_id).toBe(folder.id);
+  });
+
+  it('records an explicit library preview without changing folder or reading status', async () => {
+    const folder = await create('Archive');
+    await move(['a'], folder.id);
+    const before = getPaper('a')!;
+    expect((await app.request('/api/papers/a/opened', { method: 'POST' })).status).toBe(200);
+    expect(getPaper('a')).toMatchObject({
+      folder_id: folder.id,
+      read_status: before.read_status,
+      updated_at: before.updated_at,
+      last_opened_at: expect.any(String),
+    });
+    expect((await app.request('/api/papers/missing/opened', { method: 'POST' })).status).toBe(404);
+  });
+
+  it('undoes only still-current duplicate moves in a mixed PDF batch and preserves newer metadata', async () => {
+    const from = await create('Source');
+    const to = await create('Destination');
+    const later = await create('Later');
+    await move(['a', 'b'], from.id);
+    db.prepare("UPDATE papers SET doi='10.1234/other' WHERE id='b'").run();
+    vi.mocked(extractBlocks).mockResolvedValueOnce({
+      ...extraction, blocks: [{ idx: 0, page: 1, text: 'doi:10.1234/existing', lines: [], pageW: 100, pageH: 100, isRef: false, kind: 'body', spans: [] }],
+    }).mockResolvedValueOnce({
+      ...extraction, blocks: [{ idx: 0, page: 1, text: 'doi:10.1234/other', lines: [], pageW: 100, pageH: 100, isRef: false, kind: 'body', spans: [] }],
+    });
+    const form = new FormData();
+    form.append('folderId', to.id);
+    form.append('file', new File(['%PDF mocked'], 'first.pdf'));
+    form.append('file', new File(['not a PDF'], 'invalid.pdf'));
+    form.append('file', new File(['%PDF mocked'], 'second.pdf'));
+    const uploaded = await app.request('/api/papers/upload', { method: 'POST', body: form });
+    const results = await uploaded.json();
+    expect(results).toEqual([
+      expect.objectContaining({ paperId: 'a', folderId: to.id, move: { title: 'Existing paper', from: { id: from.id, name: from.name }, to: { id: to.id, name: to.name }, undoToken: expect.any(String) } }),
+      { name: 'invalid.pdf', error: expect.stringContaining('PDF') },
+      expect.objectContaining({ paperId: 'b', folderId: to.id }),
+    ]);
+    const tokens = [results[0].move.undoToken, results[2].move.undoToken];
+    await move(['a'], later.id);
+    await move(['a'], to.id);
+    const unrelated = await request('/papers/import/undo-moves', 'POST', { tokens: ['unrelated'] });
+    expect(await unrelated.json()).toEqual({ restored: [] });
+    expect(getPaper('b')?.folder_id).toBe(to.id);
+    await request('/papers/b', 'PATCH', { starred: true });
+    const undo = () => request('/papers/import/undo-moves', 'POST', { tokens });
+    expect(await (await undo()).json()).toEqual({ restored: ['b'] });
+    expect(getPaper('a')?.folder_id).toBe(to.id);
+    expect(getPaper('b')).toMatchObject({ folder_id: from.id, starred: 1 });
+    expect(await (await undo()).json()).toEqual({ restored: [] });
+  });
+
+  it('does not move a paper out of the destination if its original folder was deleted', async () => {
+    const from = await create('Source');
+    const to = await create('Destination');
+    await move(['a'], from.id);
+    const result = await importFromInput('10.1234/existing', null, to.id);
+    await app.request(`/api/folders/${from.id}`, { method: 'DELETE' });
+    const undo = await request('/papers/import/undo-moves', 'POST', { tokens: [result.move!.undoToken] });
+    expect(await undo.json()).toEqual({ restored: [] });
+    expect(getPaper('a')?.folder_id).toBe(to.id);
   });
 
   it('assigns metadata imports and safely unfiles when their destination is deleted during lookup', async () => {
@@ -167,6 +235,7 @@ describe('folder import contract', () => {
     await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' });
     lookup.resolve({ ...metadata, title: 'Race paper' });
     const result = await pending;
+    expect(result.folderId).toBeNull();
     expect(getPaper(result.paperId)?.folder_id).toBeNull();
   });
 

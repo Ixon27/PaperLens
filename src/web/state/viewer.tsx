@@ -1,11 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode } from 'react';
 import type { Highlight, PdfHighlighterUtils } from 'react-pdf-highlighter-extended';
 import { rangesFor, showSource } from '../pdf/syncHighlight';
 import type { AskInput, BlockDto } from '../types';
+import { discussionRequests, initialDiscussion, type DiscussionAction, type DiscussionRequests } from './discussionRequests';
 
 export type TabId = 'overview' | 'analysis' | 'figures' | 'mindmap' | 'lineage' | 'citations' | 'highlights' | 'quiz' | 'presentation';
 export type PdfMode = 'split' | 'full-panel';
-export type PendingAsk = AskInput & { nonce: number };
 
 export interface ViewerState {
   utilsRef: MutableRefObject<PdfHighlighterUtils | null>;
@@ -20,9 +20,8 @@ export interface ViewerState {
   setNumPages(n: number): void;
   /** Open 요약·토론 and send `input` to 토론. */
   requestAsk(input: AskInput): void;
-  /** The latest requestAsk input not yet consumed by 토론. */
-  pendingAsk: PendingAsk | null;
-  takePendingAsk(nonce: number): void;
+  discussion: DiscussionRequests;
+  dispatchDiscussion: Dispatch<DiscussionAction>;
   figureFocus: { anchor: string; autoStart: boolean; nonce: number } | null;
   openFigure(anchor: string, autoStart: boolean): void;
   takeFigureFocus(nonce: number): void;
@@ -79,8 +78,9 @@ function storedTab(): TabId {
 }
 
 /** A boolean kept in localStorage across papers and launches. */
-function useStoredFlag(key: string, fallback: boolean): [boolean, (on: boolean) => void] {
+function useStoredFlag(key: string, fallback: boolean, entryOverride?: boolean): [boolean, (on: boolean) => void] {
   const [value, setValue] = useState(() => {
+    if (entryOverride !== undefined) return entryOverride;
     const saved = localStorage.getItem(key);
     return saved === null ? fallback : saved === '1';
   });
@@ -95,18 +95,20 @@ function useStoredFlag(key: string, fallback: boolean): [boolean, (on: boolean) 
 }
 
 export function ViewerProvider({ children }: { children: ReactNode }) {
+  const [entry] = useState(() => new URLSearchParams(window.location.search).get('view'));
   const utilsRef = useRef<PdfHighlighterUtils | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [numPages, setNumPages] = useState(0);
-  const [pendingAsk, setPendingAsk] = useState<PendingAsk | null>(null);
+  const [discussion, dispatchDiscussion] = useReducer(discussionRequests, initialDiscussion);
+  const askNonce = useRef(0);
   const [figureFocus, setFigureFocus] = useState<ViewerState['figureFocus']>(null);
   const [pdfMode, setPdfMode] = useState<PdfMode>('split');
-  const [showTranslation, setShowTranslation] = useStoredFlag('pr.showTranslation', false);
-  const [sidebarOpen, setSidebarOpen] = useStoredFlag('pr.sidebarOpen', false);
+  const [showTranslation, setShowTranslation] = useStoredFlag('pr.showTranslation', false, entry === 'read' ? false : undefined);
+  const [sidebarOpen, setSidebarOpen] = useStoredFlag('pr.sidebarOpen', false, entry === 'analysis' ? true : entry === 'read' ? false : undefined);
   const [keywordsFocus, setKeywordsFocus] = useState(0);
   const [termsVersion, setTermsVersion] = useState(0);
   const bumpTerms = useCallback(() => setTermsVersion((v) => v + 1), []);
-  const [tab, setTabState] = useState<TabId>(storedTab);
+  const [tab, setTabState] = useState<TabId>(() => entry === 'analysis' ? 'analysis' : storedTab());
   const tabRef = useRef(tab);
   const pdfModeRef = useRef(pdfMode);
   pdfModeRef.current = pdfMode;
@@ -147,11 +149,12 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     sourceCleanup.current?.();
     clearTimeout(sourceTimer.current);
     showSource([]);
+    const page = block.spans.find(([, , from, to]) => from < end && to > start)?.[0] ?? block.page;
     const deadline = Date.now() + 5000;
     const go = () => {
       // A saved quiz can load before PdfHighlighter has constructed its page views.
-      const readyViewer = utilsRef.current?.getViewer();
-      if (!readyViewer?.getPageView(block.page - 1)) {
+      const viewer = utilsRef.current?.getViewer();
+      if (!viewer?.getPageView(page - 1)?.viewport) {
         if (Date.now() < deadline) {
           const frame = requestAnimationFrame(go);
           sourceCleanup.current = () => cancelAnimationFrame(frame);
@@ -159,10 +162,21 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
         return;
       }
       sourceCleanup.current = null;
-      scrollToBlock(block);
+      if (!block.spans.length) {
+        scrollToBlock(block);
+        return;
+      }
+      const pane = viewer.container;
       const paint = () => {
         const ranges = rangesFor(block, start, end);
-        if (!ranges.length) return false;
+        const first = ranges.find((range) => range.startContainer.parentElement?.closest('.page')?.getAttribute('data-page-number') === String(page));
+        const target = first?.getBoundingClientRect();
+        if (!target?.height) return false;
+        const viewport = pane.getBoundingClientRect();
+        const x = target.left - viewport.left;
+        const y = target.top - viewport.top;
+        if (viewer.currentPageNumber !== page || y < 16 || y + target.height > pane.clientHeight - 16) pane.scrollTop += y - 24;
+        if (x < 12 || x + target.width > pane.clientWidth - 12) pane.scrollLeft += x - 16;
         showSource(ranges);
         sourceTimer.current = window.setTimeout(() => {
           showSource([]);
@@ -171,22 +185,26 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
         return true;
       };
       if (paint()) return;
-      const viewer = utilsRef.current?.getViewer();
-      if (!viewer) return;
       const cleanup = () => {
         viewer.eventBus.off('textlayerrendered', onRendered);
+        pane.removeEventListener('wheel', cleanup, true);
+        pane.removeEventListener('pointerdown', cleanup, true);
+        pane.removeEventListener('keydown', cleanup, true);
         clearTimeout(timeout);
         if (sourceCleanup.current === cleanup) sourceCleanup.current = null;
       };
       const onRendered = (e: { pageNumber: number }) => {
-        if (e.pageNumber === block.page) {
-          paint();
-          cleanup();
-        }
+        if (e.pageNumber === page && paint()) cleanup();
       };
-      viewer.eventBus.on('textlayerrendered', onRendered);
       const timeout = setTimeout(cleanup, 5000);
+      viewer.eventBus.on('textlayerrendered', onRendered);
+      pane.addEventListener('wheel', cleanup, { capture: true, passive: true });
+      pane.addEventListener('pointerdown', cleanup, true);
+      pane.addEventListener('keydown', cleanup, true);
       sourceCleanup.current = cleanup;
+      if (page === block.page) scrollToBlock(block);
+      else viewer.currentPageNumber = page;
+      if (paint()) cleanup();
     };
     if (pdfModeRef.current === 'full-panel') {
       setPdfMode('split');
@@ -197,7 +215,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
 
   const requestAsk = useCallback(
     (input: AskInput) => {
-      setPendingAsk({ ...input, nonce: Date.now() + Math.random() });
+      dispatchDiscussion({ type: 'enqueue', nonce: ++askNonce.current, ask: input });
       setTab('overview');
       setSidebarOpen(true);
     },
@@ -209,10 +227,6 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
     setSidebarOpen(true);
     setKeywordsFocus((n) => n + 1);
   }, [setTab, setSidebarOpen]);
-
-  const takePendingAsk = useCallback((nonce: number) => {
-    setPendingAsk((p) => (p && p.nonce === nonce ? null : p));
-  }, []);
 
   const openFigure = useCallback((anchor: string, autoStart: boolean) => {
     setFigureFocus({ anchor, autoStart, nonce: Date.now() + Math.random() });
@@ -234,8 +248,8 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       numPages,
       setNumPages,
       requestAsk,
-      pendingAsk,
-      takePendingAsk,
+      discussion,
+      dispatchDiscussion,
       figureFocus,
       openFigure,
       takeFigureFocus,
@@ -259,8 +273,7 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       currentPage,
       numPages,
       requestAsk,
-      pendingAsk,
-      takePendingAsk,
+      discussion,
       figureFocus,
       openFigure,
       takeFigureFocus,

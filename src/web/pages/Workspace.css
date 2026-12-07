@@ -47,7 +47,7 @@
 
 .reader-button:disabled { opacity: .5; }
 .reader-button:hover:not(:disabled), .reader-button[aria-expanded='true'] { background: var(--pr-hover); color: var(--pr-fg); }
-.reader-notes-toggle[aria-expanded='true'] { background: var(--pr-accent-soft); color: var(--pr-accent); }
+.reader-notes-toggle[aria-expanded='true'], .reader-mode[aria-expanded='true'], .reader-actions > [aria-pressed='true'] { background: var(--pr-accent-soft); color: var(--pr-accent); }
 .reader-icon-button { min-width: 32px; padding: 0; }
 .reader-tools { position: relative; }
 .reader-tools > button[aria-expanded='true'] .reader-tool-chevron { transform: rotate(180deg); }

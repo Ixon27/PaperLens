@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COMPARISON_DIMENSIONS, buildComparisonSources, comparisonMarkdown, comparisonSourceHref, locateComparisonSource, parseComparisonResult, selectComparisonBlocks, validateComparisonGeneration, type ComparisonInputPaper, type ComparisonResult } from '../src/shared/comparison';
 import { parsePageHref } from '../src/shared/cite';
+import { comparisonClaimAnchor, comparisonEvidenceHrefs, comparisonReturnHref } from '../src/web/components/comparison-navigation';
 
 // Isolated SQLite and no real CLI, config, user directories, PDF files, credentials or Drive calls.
 vi.mock('../src/server/config', () => ({ PATHS: { db: ':memory:', pdfs: '/nonexistent-comparison-test-pdfs', images: '/nonexistent-comparison-test-images' } }));
@@ -128,6 +129,22 @@ describe('comparison selection and PDF evidence', () => {
 });
 
 describe('comparison jobs, persistence, export and sync', () => {
+  it('round-trips a folder and exact comparison source while preserving the PDF quote hash', () => {
+    const literal = 'A source (quoted) with #, %, & and ~';
+    const source = { paperId: '논문 / A', page: 7, quote: literal, blockIdx: 0, start: 0, end: literal.length };
+    const anchor = comparisonClaimAnchor('limitations', 'synthesis', 1);
+    const { evidenceHref, returnHref } = comparisonEvidenceHrefs(source, '비교 & C', anchor, '/?folder=폴더%2FA&comparison=stale&claim=old');
+    const evidence = new URL(evidenceHref, 'https://paperlens.example');
+    expect(evidence.pathname).toBe('/paper/%EB%85%BC%EB%AC%B8%20%2F%20A');
+    expect(evidence.searchParams.get('view')).toBe('read');
+    expect(evidence.searchParams.get('sourceBlock')).toBe('0');
+    expect(parsePageHref(evidence.hash)).toEqual({ page: 7, endPage: null, quote: source.quote });
+    expect(comparisonReturnHref(evidence.search)).toBe(returnHref);
+    const library = new URL(returnHref, evidence.origin);
+    expect([...library.searchParams]).toEqual([['folder', '폴더/A'], ['comparison', '비교 & C'], ['claim', 'comparison-limitations-synthesis-source-1']]);
+    expect(comparisonReturnHref(new URLSearchParams({ comparisonReturn: '//other.example/?comparison=a&claim=b' }).toString())).toBeNull();
+  });
+
   it('saves immutable replicas, lists once, exports original paper/page/quote links, and survives one source deletion', async () => {
     const started = startComparison(['a', 'b']);
     expect(getJobRow(started.jobId)!.paper_id).toBeNull();

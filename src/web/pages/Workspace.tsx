@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { FIELD_LABELS } from '../../shared/fields';
 import { api } from '../api';
-import { ComparisonSourceNavigation } from '../components/ComparisonDialog';
+import { ComparisonReturnLink, ComparisonSourceNavigation } from '../components/ComparisonDialog';
 import { PresentationPanel } from '../panels/PresentationPanel';
 import { SearchHighlightNavigation } from '../components/SearchHighlightNavigation';
 import { primaryBtnCls } from '../components/Dialog';
@@ -44,6 +44,7 @@ import { PaperProvider, usePaper } from '../state/paper';
 import { SyncHoverProvider } from '../state/syncHover';
 import { useJob, type JobHandle } from '../state/useJob';
 import { useViewer, ViewerProvider, type TabId } from '../state/viewer';
+import { rememberReadingPage } from '../state/readingPosition';
 import type { PaperDto } from '../types';
 import { authorShort } from './Library';
 import './Workspace.css';
@@ -61,7 +62,7 @@ const PANELS = [
   { id: 'lineage', label: '인용 계보', Icon: GitFork, Panel: LineagePanel },
   { id: 'citations', label: '인용·관련 논문', Icon: Quote, Panel: CitationsPanel },
 ] as const;
-const [, ...TOOLS] = PANELS;
+const TOOLS = PANELS.filter((panel) => panel.id !== 'highlights' && panel.id !== 'analysis');
 
 /** Reading column share of the window, kept separately for with and without the translation pane. */
 const SPLIT_KEY = 'pr.split';
@@ -153,6 +154,7 @@ export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?:
     return (
       <div className="p-6">
         <Link href={libraryHref} className="reader-button"><ArrowLeft size={16} aria-hidden="true" />라이브러리</Link>
+        <ComparisonReturnLink />
         {error ? (
           <p className="mt-4 text-danger" role="alert">
             {error} <button className="ml-2 underline" onClick={() => void reloadPaper()}>다시 시도</button>
@@ -174,7 +176,7 @@ export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?:
 
 function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; reloadError: string | null }) {
   const { paper, reloadPaper, noText } = usePaper();
-  const { tab, setTab, pdfMode, setPdfMode, showTranslation, setShowTranslation, sidebarOpen, setSidebarOpen } = useViewer();
+  const { tab, setTab, pdfMode, setPdfMode, showTranslation, setShowTranslation, sidebarOpen, setSidebarOpen, currentPage, numPages } = useViewer();
   const [metaOpen, setMetaOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -184,6 +186,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const [pairedSplit, setPairedSplit] = useState(() => storedFraction(SPLIT_TR_KEY, 0.7, 0.5, 0.75));
   const [trSplit, setTrSplit] = useState(() => storedFraction(TR_SPLIT_KEY, 0.5, 0.3, 0.7));
   const notesButton = useRef<HTMLButtonElement>(null);
+  const analysisButton = useRef<HTMLButtonElement>(null);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLDivElement>(null);
   const sourceRef = useRef<HTMLDivElement>(null);
@@ -192,6 +195,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
 
   const importJob = useJob('import', { onFinish: () => void reloadPaper() });
   const notesOpen = sidebarOpen && tab === 'highlights';
+  const analysisOpen = sidebarOpen && tab === 'analysis';
   const fullPanel = sidebarOpen && pdfMode === 'full-panel';
   const translationUnavailable = !paper.hasPdf ? 'PDF를 추가하면 번역을 볼 수 있습니다.' : noText ? SCAN_TEXT : null;
   const translationOpen = !translationUnavailable && showTranslation;
@@ -199,6 +203,13 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const split = translationOpen ? pairedSplit : plainSplit;
   const panelLabel = PANELS.find((panel) => panel.id === tab)!.label;
   const meta = [authorShort(paper), paper.year, paper.journal, paper.field && FIELD_LABELS[paper.field]].filter(Boolean).join(' · ');
+  const lastPage = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (numPages > 0) lastPage.current = currentPage;
+  }, [currentPage, numPages]);
+  useLayoutEffect(() => () => {
+    if (lastPage.current !== null) rememberReadingPage(paper.id, lastPage.current);
+  }, [paper.id]);
 
   useLayoutEffect(() => {
     if (sourceRef.current) sourceRef.current.inert = fullPanel;
@@ -240,7 +251,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const closePanel = () => {
     setPdfMode('split');
     setSidebarOpen(false);
-    (notesOpen ? notesButton : toolsButton).current?.focus({ preventScroll: true });
+    (notesOpen ? notesButton : analysisOpen ? analysisButton : toolsButton).current?.focus({ preventScroll: true });
   };
 
   const openDocumentAction = (action: () => void) => {
@@ -251,7 +262,6 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
 
   return (
     <div className="reader-workspace">
-      <ComparisonSourceNavigation />
       <SearchHighlightNavigation />
       <header className="reader-header">
         <Link href={libraryHref} className="reader-button reader-back">
@@ -263,6 +273,15 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
           {meta && <p title={meta}>{meta}</p>}
         </div>
         <div className="reader-actions">
+          <ComparisonSourceNavigation />
+          <button className="reader-button" aria-pressed={translationVisible} aria-controls={translationOpen ? 'reader-translation' : undefined}
+            disabled={!!translationUnavailable} title={translationUnavailable ?? '원문과 번역을 함께 보기'}
+            onClick={() => { if (!translationVisible) setPdfMode('split'); setShowTranslation(!translationVisible); }}>
+            <Languages size={16} aria-hidden="true" />번역
+          </button>
+          <button ref={analysisButton} className="reader-button reader-mode" aria-expanded={analysisOpen} aria-controls="reader-panels" onClick={() => analysisOpen ? closePanel() : openPanel('analysis')}>
+            <FileSearch size={16} aria-hidden="true" />심층 분석
+          </button>
           <button ref={notesButton} className="reader-button reader-notes-toggle" aria-label="하이라이트·메모" aria-expanded={notesOpen} aria-controls="reader-notes" onClick={() => notesOpen ? closePanel() : openPanel('highlights')}>
             <Highlighter size={16} aria-hidden="true" />
             메모
@@ -282,28 +301,11 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
             }}
           >
             <button ref={toolsButton} className="reader-button" aria-expanded={toolsOpen} aria-controls="reader-tools-list" onClick={() => setToolsOpen((open) => !open)}>
-              <SlidersHorizontal size={16} aria-hidden="true" />도구<ChevronDown className="reader-tool-chevron" size={14} aria-hidden="true" />
+              <SlidersHorizontal size={16} aria-hidden="true" />더 보기<ChevronDown className="reader-tool-chevron" size={14} aria-hidden="true" />
             </button>
             <div id="reader-tools-list" className="reader-tools-list" hidden={!toolsOpen}>
               <div className="reader-tool-group" role="group" aria-label="읽기 도구">
                 <p>읽기 도구</p>
-                <button
-                  aria-pressed={translationVisible}
-                  aria-controls={translationOpen ? 'reader-translation' : undefined}
-                  aria-describedby={translationUnavailable ? 'reader-translation-message' : undefined}
-                  aria-disabled={!!translationUnavailable || undefined}
-                  onClick={() => {
-                    if (translationUnavailable) return;
-                    openDocumentAction(() => {
-                      if (!translationVisible) setPdfMode('split');
-                      setShowTranslation(!translationVisible);
-                    });
-                  }}
-                >
-                  <Languages size={16} aria-hidden="true" />번역 보기
-                  {translationVisible && <Check className="reader-tool-check" size={15} aria-hidden="true" />}
-                </button>
-                {translationUnavailable && <small id="reader-translation-message">{translationUnavailable}</small>}
                 {TOOLS.map(({ id, label, Icon }) => (
                   <button key={id} aria-current={sidebarOpen && tab === id ? 'true' : undefined} aria-controls="reader-panels" onClick={() => openPanel(id)}>
                     <Icon size={16} aria-hidden="true" />{label}
@@ -314,7 +316,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
               <div className="reader-tool-group" role="group" aria-label="논문 관리">
                 <p>논문 관리</p>
                 <button onClick={() => openDocumentAction(() => setMetaOpen(true))}><Pencil size={16} aria-hidden="true" />정보 수정</button>
-                <button onClick={() => openDocumentAction(() => setExportOpen(true))}><Download size={16} aria-hidden="true" />내보내기</button>
+                <button onClick={() => openDocumentAction(() => setExportOpen(true))}><Download size={16} aria-hidden="true" />Obsidian 노트로 내보내기</button>
               </div>
             </div>
           </div>
@@ -357,6 +359,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
               <div key={id} id={id === 'highlights' ? 'reader-notes' : undefined} hidden={tab !== id} data-tab={id}>
                 {((sidebarOpen && tab === id) || visited.has(id)) && (
                   id === 'highlights' ? <HighlightsPanel />
+                  : id === 'analysis' ? <AnalysisPanel blockedReason={!paper.hasPdf ? '새 분석을 시작하려면 PDF를 추가하세요.' : noText ? SCAN_TEXT : undefined} />
                   : !paper.hasPdf ? <Blocked text="PDF를 먼저 추가해 주세요." />
                   : noText ? <Blocked text={SCAN_TEXT} />
                   : <Suspense fallback={<Spinner text="불러오는 중…" />}><Panel /></Suspense>

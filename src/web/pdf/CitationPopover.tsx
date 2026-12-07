@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import { Link } from 'wouter';
 import { api, subscribeJob } from '../api';
 import { smallBtnCls } from '../components/Dialog';
@@ -128,7 +129,7 @@ export function LibraryButton({ imp, doi, label, onNeedDoi }: { imp: ImportState
   }
   const disabled = imp.busy || noDoi || (!doi && !onNeedDoi);
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="inline-flex flex-wrap items-center gap-1.5">
       <button
         className={smallBtnCls}
         disabled={disabled}
@@ -304,9 +305,18 @@ export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: strin
     };
   }, [paperId, query]);
 
+  useLayoutEffect(() => ref.current?.focus({ preventScroll: true }), []);
+
+  const dismiss = useCallback(() => {
+    if (ref.current?.contains(document.activeElement)) {
+      ref.current.parentElement?.querySelector<HTMLElement>('.PdfHighlighter')?.focus({ preventScroll: true });
+    }
+    onClose();
+  }, [onClose]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') dismiss();
     };
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
@@ -317,14 +327,17 @@ export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: strin
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDown);
     };
-  }, [onClose]);
+  }, [dismiss, onClose]);
 
   const label = hit.kind === 'numeric' ? `[${hit.keys.join(',')}]` : `${hit.family} ${hit.year}`;
 
   return (
     <div
       ref={ref}
-      className="pr-tip absolute z-50 overflow-y-auto rounded-xl border border-line bg-raised p-2 shadow-pop"
+      role="dialog"
+      aria-label={`인용 ${label}`}
+      tabIndex={-1}
+      className="pr-tip absolute z-50 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-2 shadow-pop [overflow-wrap:anywhere]"
       style={{
         ...pos,
         width: 'min(420px, calc(100% - 16px))',
@@ -333,6 +346,12 @@ export function CitationPopover({ paperId, hit, pos, onClose }: { paperId: strin
       }}
       onClick={(e) => e.stopPropagation()}
     >
+      <div className="mb-1 flex items-center justify-between gap-2 px-1">
+        <span className="min-w-0 text-[12px] font-medium text-fg-muted">{label}</span>
+        <button type="button" className="grid h-7 w-7 shrink-0 place-items-center rounded-md hover:bg-hover" aria-label="인용 닫기" onClick={dismiss}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
       {state.kind === 'loading' && <div className="p-2 text-[12.5px] text-fg-muted">불러오는 중…</div>}
       {state.kind === 'pending' && <div className="p-2 text-[12.5px] text-fg-muted">참고문헌 목록 추출 중…</div>}
       {state.kind === 'error' && <div className="p-2 text-[12.5px] text-danger">{state.message}</div>}

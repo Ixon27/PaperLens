@@ -15,10 +15,10 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { api, ApiError } from '../api';
 import { smallBtnCls } from '../components/Dialog';
-import { JobBar } from '../components/JobBar';
+import { isCancelled, JobBar } from '../components/JobBar';
 import { PageChip } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { useToast } from '../components/Toast';
@@ -26,7 +26,9 @@ import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
 import type { ArtifactDto } from '../types';
+import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
 import { useGraphFullscreen } from './useGraphFullscreen';
+import { useResultData } from './useResultData';
 
 type MindKind = 'background' | 'question' | 'method' | 'finding' | 'limitation' | 'concept';
 
@@ -52,6 +54,7 @@ const NODE_W = 260;
 // Each text block is capped at three lines; reserve a full row for each page chip.
 const nodeHeight = (data: MindData) => 76 + 60 * data.bullets.length + 28 * data.pages.length;
 const CloseFullscreen = createContext<() => void>(() => {});
+const SelectedNode = createContext<string | null>(null);
 
 const KIND_BORDER: Record<MindKind, string> = {
   background: 'border-l-slate-400',
@@ -71,6 +74,7 @@ function flatten(root: MindNode): { nodes: MindFlowNode[]; edges: Edge[] } {
       id,
       type: 'mind',
       position: { x: 0, y: 0 },
+      ariaLabel: n.label,
       data: { label: n.label, kind: n.kind ?? null, bullets: n.bullets ?? [], pages: n.pages ?? [], isRoot: parent === null, side },
     });
     if (parent !== null) edges.push({ id: `${parent}->${id}`, source: parent, target: id, sourceHandle: side, type: 'smoothstep' });
@@ -117,14 +121,18 @@ function layout(nodes: MindFlowNode[], edges: Edge[], positions: Positions): Min
   });
 }
 
-function MindCard({ data }: NodeProps<MindFlowNode>) {
+function MindCard({ id, data }: NodeProps<MindFlowNode>) {
   const { jumpToPage } = useViewer();
   const closeFullscreen = useContext(CloseFullscreen);
+  const selected = useContext(SelectedNode) === id;
   const border = data.kind ? KIND_BORDER[data.kind] : data.isRoot ? 'border-l-fg' : 'border-l-line-strong';
   return (
     <div className={`rounded-md border border-line border-l-4 bg-surface px-2.5 py-1.5 shadow-sm ${border}`} style={{ width: NODE_W }}>
       {!data.isRoot && <Handle type="target" position={data.side === 'left' ? Position.Right : Position.Left} className="!h-1.5 !w-1.5 !border-0 !bg-line-strong" />}
-      <div title={data.label} className={`line-clamp-3 break-words font-bold leading-snug text-fg ${data.isRoot ? 'text-[14px]' : 'text-[13px]'}`}>{data.label}</div>
+      <button type="button" data-mind-node-details aria-label={`${data.label} 상세 보기`} aria-expanded={selected}
+        aria-controls={selected ? 'mindmap-node-details' : undefined} className="block w-full rounded-sm text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+        <span className={`line-clamp-3 break-words font-bold leading-snug text-fg ${data.isRoot ? 'text-[14px]' : 'text-[13px]'}`}>{data.label}</span>
+      </button>
       {data.bullets.length > 0 && (
         <ul className="mt-0.5 list-disc pl-4 text-[11.5px] leading-[20px] text-fg-muted">
           {data.bullets.map((b, i) => (
@@ -157,13 +165,15 @@ export function MindmapPanel() {
 
 function MindmapInner() {
   const { paper, reloadPaper } = usePaper();
-  const { tab, pdfMode, setPdfMode } = useViewer();
+  const { tab, pdfMode, setPdfMode, jumpToPage } = useViewer();
   const toast = useToast();
   const { fitView, getNodes } = useReactFlow<MindFlowNode, Edge>();
   const [nodes, setNodes, onNodesChange] = useNodesState<MindFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
-  const [artifact, setArtifact] = useState<ArtifactDto<MindmapContent> | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ id: string; trigger: HTMLElement } | null>(null);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const { expanded, setExpanded, container, button } = useGraphFullscreen();
 
@@ -174,41 +184,42 @@ function MindmapInner() {
   }, [fitView]);
   useEffect(() => { fitSoon(); }, [expanded, fitSoon]);
 
-  const applyArtifact = useCallback(
-    (a: ArtifactDto<MindmapContent> | null) => {
-      setArtifact(a);
-      if (!a) {
-        setNodes([]);
-        setEdges([]);
-        return;
-      }
-      const flat = flatten(a.content.root);
-      setNodes(layout(flat.nodes, flat.edges, a.content.positions));
-      setEdges(flat.edges);
-      fitSoon();
-    },
-    [setNodes, setEdges, fitSoon],
-  );
-
-  const loadArtifact = useCallback(async () => {
-    try {
-      const a = await api<ArtifactDto<string>>(`/api/papers/${paper.id}/artifacts/mindmap`);
-      applyArtifact({ ...a, content: JSON.parse(a.content) as MindmapContent });
-    } catch {
-      applyArtifact(null);
-    } finally {
-      setLoaded(true);
+  const applyLayout = useCallback((content: MindmapContent | undefined) => {
+    if (!content) {
+      setNodes([]);
+      setEdges([]);
+      return;
     }
-  }, [paper.id, applyArtifact]);
+    const flat = flatten(content.root);
+    setNodes(layout(flat.nodes, flat.edges, content.positions));
+    setEdges(flat.edges);
+    fitSoon();
+  }, [setNodes, setEdges, fitSoon]);
 
+  const read = useCallback(async (signal: AbortSignal) => {
+    try {
+      const a = await api<ArtifactDto<string>>(`/api/papers/${paper.id}/artifacts/mindmap`, { signal });
+      return { ...a, content: JSON.parse(a.content) as MindmapContent };
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404 && error.message === '아직 없습니다') return null;
+      throw error;
+    }
+  }, [paper.id]);
+  const result = useResultData(read);
+  const artifact = result.data;
   useEffect(() => {
-    void loadArtifact();
-  }, [loadArtifact]);
+    clearTimeout(saveTimer.current);
+    setSelection(null);
+    applyLayout(artifact?.content);
+  }, [artifact, applyLayout]);
+  useLayoutEffect(() => {
+    if (selection) detailHeading.current?.focus({ preventScroll: true });
+  }, [selection]);
 
   const job = useJob('mindmap', {
     onFinish(j) {
       if (j.status === 'done') {
-        void loadArtifact();
+        result.reload();
         reloadPaper();
       }
     },
@@ -241,13 +252,20 @@ function MindmapInner() {
     }, 500);
   }, [getNodes, putPositions]);
 
+  const canGenerate = artifact !== undefined && !result.loading && result.error === null && job.loaded && !job.running && !starting;
+  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
   const generate = async () => {
+    if (!canGenerate) return;
     if (artifact && !confirm('마인드맵을 다시 생성할까요? 지금 배치는 사라집니다.')) return;
+    setStarting(true);
+    setGenerationError(null);
     try {
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/mindmap`, { method: 'POST' });
       job.attach(jobId);
     } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
+      setGenerationError((e as Error).message);
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -255,9 +273,18 @@ function MindmapInner() {
     if (!artifact) return;
     clearTimeout(saveTimer.current);
     await putPositions({});
-    applyArtifact({ ...artifact, content: { ...artifact.content, positions: {} } });
+    applyLayout({ ...artifact.content, positions: {} });
   };
 
+  const chosen = selection ? nodes.find((node) => node.id === selection.id)?.data : undefined;
+  const closeDetails = () => {
+    selection?.trigger.focus({ preventScroll: true });
+    setSelection(null);
+  };
+  const jumpToSource = (page: number) => {
+    setExpanded(false);
+    jumpToPage(page);
+  };
   const btn = smallBtnCls;
   const big = pdfMode === 'full-panel';
 
@@ -267,10 +294,10 @@ function MindmapInner() {
       <div className="flex shrink-0 flex-col gap-2 border-b border-line px-3 py-2">
         <AiUsageNotice profile="heavy" requests={1} />
         <div className="flex flex-wrap items-center gap-1.5">
-          <button className={btn} disabled={job.running} onClick={() => void generate()}>
-            {artifact ? '다시 생성' : '생성'}
+          <button className={btn} disabled={!canGenerate} onClick={() => void generate()}>
+            {starting ? '요청 중…' : generationFailed || artifact ? '다시 생성' : '생성'}
           </button>
-          <button className={btn} disabled={!artifact || job.running} onClick={() => void autoArrange()}>
+          <button className={btn} disabled={!artifact || job.running || starting} onClick={() => void autoArrange()}>
             자동 정렬
           </button>
           <button
@@ -293,36 +320,66 @@ function MindmapInner() {
             </span>
           )}
         </div>
-        <JobBar job={job.job} onCancel={() => void job.cancel()} label="마인드맵 생성 중…" />
+        {generationError ? <p role="alert" className="text-[13px] text-danger">마인드맵 생성 실패: {generationError}</p>
+          : <JobBar job={job.job} onCancel={() => void job.cancel()} label="마인드맵 생성 중…" />}
+        <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
+        <ResultLoadFeedback label="마인드맵" loading={result.loading} error={result.error} reload={result.reload} />
       </div>
-      <div className="relative min-h-0 flex-1">
-        {artifact ? (
-          <CloseFullscreen.Provider value={() => setExpanded(false)}>
-          <ReactFlow
-            colorMode="system"
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={nodeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onNodeDragStop={onNodeDragStop}
-            nodesConnectable={false}
-            fitView
-            fitViewOptions={{ padding: 0.15 }}
-            minZoom={0.1}
-            proOptions={{ hideAttribution: true }}
-          >
-            <Controls showInteractive={false} />
-            <MiniMap pannable zoomable />
-          </ReactFlow>
-          </CloseFullscreen.Provider>
-        ) : (
-          loaded &&
-          !job.running && (
-            <div className="p-6 text-[13px] text-fg-muted">
-              논문 구조를 마인드맵으로 만듭니다. 위의 <b>생성</b>을 누르세요.
+      <div className="flex min-h-0 flex-1 flex-col">
+        {artifact && <>
+          <div className="relative min-h-0 flex-1" onKeyDownCapture={(event) => {
+            if ((event.key !== 'Enter' && event.key !== ' ') || !(event.target instanceof HTMLElement) || !event.target.matches('.react-flow__node')) return;
+            const trigger = event.target.querySelector<HTMLButtonElement>('[data-mind-node-details]');
+            if (trigger) {
+              event.preventDefault();
+              event.stopPropagation();
+              trigger.click();
+            }
+          }}>
+            <CloseFullscreen.Provider value={() => setExpanded(false)}>
+              <SelectedNode.Provider value={selection?.id ?? null}>
+                <ReactFlow
+                  colorMode="system"
+                  nodes={nodes}
+                  edges={edges}
+                  nodeTypes={nodeTypes}
+                  onNodesChange={onNodesChange}
+                  onEdgesChange={onEdgesChange}
+                  onNodeDragStop={onNodeDragStop}
+                  onNodeClick={(event, node) => {
+                    const trigger = event.currentTarget.querySelector<HTMLButtonElement>('[data-mind-node-details]');
+                    if (trigger) setSelection({ id: node.id, trigger });
+                  }}
+                  nodesConnectable={false}
+                  fitView
+                  fitViewOptions={{ padding: 0.15 }}
+                  minZoom={0.1}
+                  proOptions={{ hideAttribution: true }}
+                >
+                  <Controls showInteractive={false} />
+                  <MiniMap pannable zoomable />
+                </ReactFlow>
+              </SelectedNode.Provider>
+            </CloseFullscreen.Provider>
+          </div>
+          {chosen && <section id="mindmap-node-details" aria-labelledby="mindmap-node-title"
+            className="max-h-[45%] shrink-0 overflow-y-auto border-t border-line bg-surface p-3 text-[13px]"
+            onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); closeDetails(); } }}>
+            <div className="flex items-start gap-2">
+              <h3 id="mindmap-node-title" ref={detailHeading} tabIndex={-1} className="min-w-0 flex-1 break-words font-semibold text-fg">{chosen.label}</h3>
+              <button type="button" className={`${smallBtnCls} shrink-0`} onClick={closeDetails}>상세 닫기</button>
             </div>
-          )
+            {chosen.bullets.length > 0 && <ul className="mt-2 list-disc space-y-1 break-words pl-5 text-fg-muted">
+              {chosen.bullets.map((bullet, index) => <li key={index}>{bullet}</li>)}
+            </ul>}
+            {chosen.pages.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-1 text-fg-muted">
+              <span>원문</span>
+              {chosen.pages.map((page) => <PageChip key={page} page={page} onJump={jumpToSource} />)}
+            </div>}
+          </section>}
+        </>}
+        {artifact === null && canGenerate && !generationFailed && (
+          <div className="p-6 text-[13px] text-fg-muted">논문 구조를 마인드맵으로 만듭니다. 위의 <b>생성</b>을 누르세요.</div>
         )}
       </div>
     </div>

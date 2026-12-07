@@ -67,7 +67,7 @@ function ProviderRow({ id, name, setup, auth, desktop }: { id: Engine; name: str
       description={<><a className="text-accent hover:underline" href={setup} target="_blank" rel="noreferrer">공식 설치 안내</a>{' · '}<a className="text-accent hover:underline" href={auth} target="_blank" rel="noreferrer">로그인 도움말</a></>}>
       {desktop && <div className="mt-2 space-y-2">
         <div className="flex flex-wrap gap-2">
-          {running ? <button className={btnCls} disabled={busy} onClick={() => void action('cancel')}>취소</button> : <>
+          {running ? <button className={btnCls} disabled={busy} onClick={() => void action('cancel')}>연결 작업 취소</button> : <>
             {status && <button className={btnCls} disabled={busy || (!status.installed && !status.canInstall)} onClick={() => void action('connect')}>{status.operation?.state === 'error' || status.operation?.state === 'cancelled' ? '브라우저 계정 연결 다시 시도' : status.auth === 'connected' ? '계정 다시 연결' : '브라우저 계정 연결'}</button>}
             <button className={smallGhostBtnCls} disabled={busy} onClick={() => void refresh()}>다시 확인</button>
           </>}
@@ -86,7 +86,7 @@ function ProviderRow({ id, name, setup, auth, desktop }: { id: Engine; name: str
 }
 
 export function ProviderConnections({ desktop }: { desktop: boolean }) {
-  return <SettingsSection title="AI 연결" note={desktop ? '비밀번호나 토큰은 앱에 입력하지 않습니다. 브라우저가 별도 코드를 표시할 때만 CLI에 전달합니다.' : '계정 연결은 데스크톱 앱에서 할 수 있습니다. AI 없이도 PDF를 읽을 수 있습니다.'}>
+  return <SettingsSection title="AI 계정" note={desktop ? '비밀번호나 토큰은 앱에 입력하지 않습니다. 연결 작업 취소는 기존 CLI 계정의 로그아웃과 별개입니다. 로그아웃하려면 각 서비스의 로그인 도움말을 참고하세요.' : '계정 연결은 데스크톱 앱에서 할 수 있습니다. AI 없이도 PDF를 읽을 수 있습니다.'}>
     {desktop && <p className="px-4 py-3 text-[12px] leading-relaxed text-fg-muted">사용할 서비스 하나를 연결하세요. 처음에는 공식 CLI를 자동 설치한 뒤 브라우저에서 로그인합니다. 연결되면 해당 서비스를 기본 AI로 선택합니다.</p>}
     {providers.map((p) => <ProviderRow key={p.id} {...p} desktop={desktop} />)}
   </SettingsSection>;

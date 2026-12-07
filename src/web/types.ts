@@ -1,6 +1,7 @@
 import type { ExplainAnchor } from '../shared/explain';
 import type { MadeBy, ModelSpec } from '../shared/models';
 import type { FieldId } from '../shared/fields';
+import type { AnalysisSaveStatus } from '../shared/analysis';
 
 export interface Author {
   family: string;
@@ -21,9 +22,12 @@ export interface JobDto {
 
 export interface PaperStatus {
   analysis: boolean;
+  analysisState: AnalysisSaveStatus;
+  analysisRunning: boolean;
   mindmap: boolean;
   translation: { done: number; total: number };
   blockCount: number;
+  comparisonText: boolean;
 }
 
 export interface FolderDto {
@@ -60,6 +64,8 @@ export interface PaperDto {
     snippet: string;
     highlightId: string | null;
     page: number | null;
+    blockIdx?: number;
+    quote?: string;
   };
   status: PaperStatus;
   job: JobDto | null;

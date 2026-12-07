@@ -1,4 +1,5 @@
-import { db, now } from './db';
+import { nanoid } from 'nanoid';
+import { db, now, tx } from './db';
 import { HttpError } from './http-error';
 
 export interface FolderRow {
@@ -37,7 +38,62 @@ export function survivingFolderId(folderId: string | null | undefined): string |
   return folderId && db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId) ? folderId : null;
 }
 
-export function assignImportedPaper(paperId: string, folderId: string | null | undefined): void {
-  if (folderId === undefined) return;
-  db.prepare('UPDATE papers SET folder_id=?, updated_at=? WHERE id=?').run(survivingFolderId(folderId), now(), paperId);
+interface ImportFolderMove {
+  title: string;
+  from: Pick<FolderRow, 'id' | 'name'> | null;
+  to: Pick<FolderRow, 'id' | 'name'> | null;
+  undoToken: string;
+}
+
+// Undo belongs to this running library session, not synced paper data. Invalidate
+// on any intervening assignment, even if a later move returns to the same folder.
+db.exec(`
+  CREATE TEMP TABLE import_folder_undo (
+    paper_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, previous_folder_id TEXT
+  );
+  CREATE TEMP TRIGGER invalidate_import_folder_undo_on_move AFTER UPDATE OF folder_id ON main.papers
+    WHEN OLD.folder_id IS NOT NEW.folder_id
+    BEGIN DELETE FROM import_folder_undo WHERE paper_id=OLD.id; END;
+  CREATE TEMP TRIGGER invalidate_import_folder_undo_on_paper_delete AFTER DELETE ON main.papers
+    BEGIN DELETE FROM import_folder_undo WHERE paper_id=OLD.id; END;
+  CREATE TEMP TRIGGER invalidate_import_folder_undo_on_folder_delete AFTER DELETE ON main.folders
+    BEGIN DELETE FROM import_folder_undo WHERE previous_folder_id=OLD.id; END;
+`);
+
+export interface ImportedPaperAssignment {
+  folderId: string | null;
+  move?: ImportFolderMove;
+}
+
+export function assignImportedPaper(paperId: string, folderId: string | null | undefined): ImportedPaperAssignment {
+  const paper = db.prepare('SELECT title, folder_id FROM papers WHERE id=?').get(paperId) as { title: string; folder_id: string | null };
+  if (folderId === undefined || folderId === paper.folder_id) return { folderId: paper.folder_id };
+  const to = folderId ? (db.prepare('SELECT id, name FROM folders WHERE id=?').get(folderId) as ImportFolderMove['to'] | undefined) ?? null : null;
+  const assignedId = to?.id ?? null;
+  if (assignedId === paper.folder_id) return { folderId: assignedId };
+
+  return tx(() => {
+    const from = paper.folder_id ? db.prepare('SELECT id, name FROM folders WHERE id=?').get(paper.folder_id) as ImportFolderMove['from'] : null;
+    const undoToken = nanoid();
+    db.prepare('UPDATE papers SET folder_id=?, updated_at=? WHERE id=?').run(assignedId, now(), paperId);
+    db.prepare('INSERT INTO import_folder_undo (paper_id, token, previous_folder_id) VALUES (?,?,?)')
+      .run(paperId, undoToken, paper.folder_id);
+    return { folderId: assignedId, move: { title: paper.title, from, to, undoToken } };
+  });
+}
+
+export function undoImportedMoves(tokens: string[]): string[] {
+  return tx(() => {
+    const lookup = db.prepare('SELECT paper_id, previous_folder_id FROM import_folder_undo WHERE token=?');
+    const restore = db.prepare('UPDATE papers SET folder_id=?, updated_at=? WHERE id=?');
+    const restored: string[] = [];
+    const timestamp = now();
+    for (const token of tokens) {
+      const receipt = lookup.get(token) as { paper_id: string; previous_folder_id: string | null } | undefined;
+      if (!receipt) continue;
+      restore.run(receipt.previous_folder_id, timestamp, receipt.paper_id);
+      restored.push(receipt.paper_id);
+    }
+    return restored;
+  });
 }

@@ -14,29 +14,30 @@ import { splitSections } from '../components/SectionedMarkdown';
 import { useCopy, useToast } from '../components/Toast';
 import { usePaper } from '../state/paper';
 import { useArtifact } from '../state/useArtifact';
-import { useJob } from '../state/useJob';
+import type { DiscussionRequest } from '../state/discussionRequests';
+import { useJob, type JobHandle } from '../state/useJob';
 import { useThreadChat } from '../state/useThreadChat';
 import { useViewer } from '../state/viewer';
 import { ALT_KEY } from '../labels';
-import type { AskInput, ChatItem, TermDto, ThreadDto } from '../types';
+import type { ChatItem, TermDto, ThreadDto } from '../types';
 import type { ModelSpec } from '../../shared/models';
 
 type SectionId = 'keywords' | 'tldr' | 'summary' | 'discussion';
 type OpenState = Record<SectionId, boolean>;
 
 const OPEN_KEY = 'pr.overview.open';
-const ALL_OPEN: OpenState = { keywords: true, tldr: true, summary: true, discussion: true };
+const DEFAULT_OPEN: OpenState = { keywords: false, tldr: true, summary: false, discussion: false };
 
 function readOpen(): OpenState {
-  const out = { ...ALL_OPEN };
+  const out = { ...DEFAULT_OPEN };
   try {
     const saved = JSON.parse(localStorage.getItem(OPEN_KEY) ?? '{}') as Record<string, unknown>;
-    for (const id of Object.keys(ALL_OPEN) as SectionId[]) {
+    for (const id of Object.keys(DEFAULT_OPEN) as SectionId[]) {
       const v = saved[id];
       if (typeof v === 'boolean') out[id] = v;
     }
   } catch {
-    // a corrupt value opens everything
+    // Ignore a corrupt preference.
   }
   return out;
 }
@@ -47,29 +48,30 @@ const autoKeywordsStarted = new Set<string>();
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** 키워드 사전, 3줄 요약, 요약 and 토론 in one scroll, with the question box pinned below. */
+/** Summary and optional reading tools share a scroll; the question box stays pinned below. */
 export function OverviewPanel() {
   const [open, setOpenState] = useState(readOpen);
-  const setOpen = useCallback((id: SectionId, on: boolean) => {
-    setOpenState((o) => {
-      const next = { ...o, [id]: on };
-      localStorage.setItem(OPEN_KEY, JSON.stringify(next));
-      return next;
-    });
+  const reveal = useCallback((id: SectionId) => {
+    setOpenState((state) => state[id] ? state : { ...state, [id]: true });
   }, []);
+  const setOpen = useCallback((id: SectionId, on: boolean) => {
+    setOpenState((state) => ({ ...state, [id]: on }));
+    localStorage.setItem(OPEN_KEY, JSON.stringify({ ...readOpen(), [id]: on }));
+  }, []);
+  const revealKeywords = useCallback(() => reveal('keywords'), [reveal]);
   const scrollRef = useRef<HTMLDivElement>(null);
   /** Follow the streaming answer; set by sending, cleared when the reader scrolls up. */
   const stickRef = useRef(false);
   const onActivity = useCallback(() => {
-    setOpen('discussion', true);
+    reveal('discussion');
     stickRef.current = true;
-  }, [setOpen]);
+  }, [reveal]);
   const talk = useDiscussion(onActivity);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [talk.chat.items]);
+  }, [talk.chat.items, talk.requests]);
 
   return (
     <div className="flex h-full flex-col">
@@ -81,24 +83,32 @@ export function OverviewPanel() {
           stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
       >
-        <div className="px-3 py-2"><AiUsageNotice profile="quick" detail="저장된 결과가 없으면 분야 확인 후 요약·핵심 용어를 자동 생성합니다. 대화별 모델을 지정한 경우 대화는 그 설정을 사용합니다." /></div>
-        <KeywordsSection open={open.keywords} onOpenChange={(on) => setOpen('keywords', on)} />
         <SummarySections open={open} setOpen={setOpen} />
+        <KeywordsSection open={open.keywords} onOpenChange={(on) => setOpen('keywords', on)} onFocusRequest={revealKeywords} />
         <DiscussionSection talk={talk} open={open.discussion} onOpenChange={(on) => setOpen('discussion', on)} />
+        <details className="mx-3 my-2 text-[12px] text-fg-muted">
+          <summary className="w-fit cursor-pointer rounded px-1 py-1">AI 사용 안내</summary>
+          <AiUsageNotice
+            profile="quick"
+            detail="여기에 표시된 설정은 새로 실행할 때 적용됩니다. 분야가 확인된 논문은 이 패널에서 저장된 요약·핵심 용어가 없을 때 각각 자동으로 생성합니다. 토론에서 모델을 따로 선택하면 해당 토론에는 그 설정을 사용합니다. 저장된 결과의 모델 정보는 각 결과에 표시됩니다."
+          />
+        </details>
       </div>
       <ChatComposer
-        className="m-3 rounded-[18px] border border-line bg-raised px-3 pt-2 pb-2 transition-colors focus-within:border-line-strong"
+        className="m-3 shrink-0 rounded-[18px] border border-line bg-raised px-3 pt-2 pb-2 transition-colors focus-within:border-line-strong"
         textareaClassName="max-h-40"
         rows={2}
         placeholder="무엇이든 질문하세요 (Shift+Enter 줄바꿈)"
         busy={talk.chat.busy}
-        onSubmit={(question) => talk.send({ action: 'ask', question })}
+        sendDisabled={talk.sendDisabled}
+        draft={{ value: talk.draft, onChange: talk.setDraft }}
+        onSubmit={talk.ask}
         onStop={talk.chat.stop}
         picker={
           <ChatModelPicker
             placement="up"
             value={talk.currentThread ? talk.currentThread.model : talk.pendingModel}
-            disabled={talk.chat.busy}
+            disabled={talk.sendDisabled}
             onChange={(m) => void talk.changeModel(m)}
           />
         }
@@ -113,6 +123,7 @@ function OverviewSection({
   open,
   onOpenChange,
   actions,
+  notice,
   sectionRef,
   children,
 }: {
@@ -121,6 +132,7 @@ function OverviewSection({
   open: boolean;
   onOpenChange(on: boolean): void;
   actions?: ReactNode;
+  notice?: ReactNode;
   sectionRef?: RefObject<HTMLElement>;
   children: ReactNode;
 }) {
@@ -138,6 +150,7 @@ function OverviewSection({
         </button>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">{actions}</div>
       </div>
+      {notice && <div className="space-y-2 px-4 pb-2">{notice}</div>}
       <div className="pr-accordion" data-open={open || undefined}>
         <div
           ref={(el) => {
@@ -148,6 +161,79 @@ function OverviewSection({
         </div>
       </div>
     </section>
+  );
+}
+
+function RetryNotice({ children, onRetry, disabled = false, label = '다시 시도' }: {
+  children: ReactNode;
+  onRetry(): void;
+  disabled?: boolean;
+  label?: string;
+}) {
+  return (
+    <div className="flex items-center gap-2 text-[13px] text-danger" role="alert">
+      <span className="min-w-0 flex-1">{children}</span>
+      <button className={`${smallBtnCls} shrink-0`} disabled={disabled} onClick={onRetry}>{label}</button>
+    </div>
+  );
+}
+
+interface OverviewGeneration {
+  h: JobHandle;
+  start(): Promise<void>;
+  startError: string | null;
+  starting: boolean;
+}
+
+function useOverviewGeneration(kind: 'summary' | 'keywords', reload: () => Promise<void>): OverviewGeneration {
+  const { paper } = usePaper();
+  const h = useJob(kind, { onFinish: (job) => { if (job.status === 'done') void reload(); } });
+  const posting = useRef(false);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const start = useCallback(async () => {
+    if (posting.current) return;
+    posting.current = true;
+    (kind === 'summary' ? autoSummaryStarted : autoKeywordsStarted).add(paper.id);
+    setStarting(true);
+    setStartError(null);
+    try {
+      const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/${kind}`, { method: 'POST' });
+      h.attach(jobId);
+    } catch (e) {
+      setStartError((e as Error).message);
+    } finally {
+      posting.current = false;
+      setStarting(false);
+    }
+  }, [paper.id, kind, h.attach]);
+  return { h, start, startError, starting };
+}
+
+function GenerationNotice({ label, generation }: {
+  label: string;
+  generation: OverviewGeneration;
+}) {
+  const { h, start, startError, starting } = generation;
+  const cancelled = isCancelled(h.job);
+  const failure = !starting && !h.running && (startError || (h.job?.status === 'error' && !cancelled ? h.job.error || `${label} 생성에 실패했습니다.` : null));
+  return (
+    <>
+      {h.loadError && (
+        <RetryNotice onRetry={h.retryLoad} label="상태 다시 불러오기">{label} 작업 상태를 불러오지 못했습니다. {h.loadError}</RetryNotice>
+      )}
+      {starting && <Spinner text={`${label} 생성 준비 중…`} />}
+      {h.running && <JobBar job={h.job} onCancel={() => void h.cancel()} />}
+      {failure && (
+        <RetryNotice onRetry={() => void start()} label="생성 다시 시도" disabled={!h.loaded}>{label}: {failure}</RetryNotice>
+      )}
+      {!starting && !failure && cancelled && (
+        <div className="flex items-center gap-2 text-[13px] text-fg-muted">
+          <span className="min-w-0 flex-1">{label} 생성을 멈췄습니다.</span>
+          <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>다시 만들기</button>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -196,55 +282,64 @@ function Clamp({ maxPx, children }: { maxPx: number; children: ReactNode }) {
 
 const HOVER_MS = 150;
 
-function KeywordsSection({ open, onOpenChange }: { open: boolean; onOpenChange(on: boolean): void }) {
+function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean; onOpenChange(on: boolean): void; onFocusRequest(): void }) {
   const { paper } = usePaper();
   const { termsVersion, keywordsFocus } = useViewer();
   const toast = useToast();
   const copy = useCopy();
   const [terms, setTerms] = useState<TermDto[] | null>(null);
+  const [termsLoading, setTermsLoading] = useState(true);
+  const [termsError, setTermsError] = useState<string | null>(null);
+  const termLoad = useRef<AbortController | null>(null);
   const [hover, setHover] = useState<{ term: TermDto; rect: DOMRect } | null>(null);
   const timers = useRef<{ open?: ReturnType<typeof setTimeout>; close?: ReturnType<typeof setTimeout> }>({});
   const sectionRef = useRef<HTMLElement>(null);
   const focusSeen = useRef(0);
 
   const reload = useCallback(async () => {
+    termLoad.current?.abort();
+    const ac = new AbortController();
+    termLoad.current = ac;
+    setTermsLoading(true);
+    setTermsError(null);
     try {
-      setTerms(await api<TermDto[]>(`/api/papers/${paper.id}/terms`));
+      const next = await api<TermDto[]>(`/api/papers/${paper.id}/terms`, { signal: ac.signal });
+      if (termLoad.current === ac) setTerms(next);
     } catch (e) {
-      setTerms((t) => t ?? []);
-      toast((e as Error).message, { tone: 'error' });
+      if (termLoad.current === ac) setTermsError((e as Error).message);
+    } finally {
+      if (termLoad.current === ac) {
+        termLoad.current = null;
+        setTermsLoading(false);
+      }
     }
-  }, [paper.id, toast]);
+  }, [paper.id]);
   useEffect(() => {
     void reload();
+    return () => {
+      termLoad.current?.abort();
+      termLoad.current = null;
+    };
   }, [reload, termsVersion]);
 
-  const kw = useJob('keywords', { onFinish: () => void reload() });
-  const start = useCallback(async () => {
-    try {
-      const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/keywords`, { method: 'POST' });
-      kw.attach(jobId);
-    } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
-    }
-  }, [paper.id, kw.attach, toast]);
+  const generation = useOverviewGeneration('keywords', reload);
+  const { h: kw, start, startError, starting } = generation;
 
   // The first time a paper without AI-picked terms shows here, pick them.
   useEffect(() => {
-    if (paper.field === null) return;
+    if (paper.field === null || termsLoading || termsError || termLoad.current) return;
     if (terms === null || terms.some((t) => t.source === 'auto') || !kw.loaded || kw.running || kw.job?.status === 'error') return;
     if (autoKeywordsStarted.has(paper.id)) return;
-    autoKeywordsStarted.add(paper.id);
     void start();
-  }, [terms, kw.loaded, kw.running, kw.job?.status, paper.id, paper.field, start]);
+  }, [terms, termsLoading, termsError, kw.loaded, kw.running, kw.job?.status, paper.id, paper.field, start]);
 
   // 키워드 사전에서 보기 (TermCard).
   useEffect(() => {
     if (keywordsFocus === focusSeen.current) return;
     focusSeen.current = keywordsFocus;
-    onOpenChange(true);
+    onFocusRequest();
     sectionRef.current?.scrollIntoView({ block: 'start' });
-  }, [keywordsFocus, onOpenChange]);
+  }, [keywordsFocus, onFocusRequest]);
 
   const showTerm = (term: TermDto, el: HTMLElement, delay: number) => {
     clearTimeout(timers.current.close);
@@ -297,7 +392,8 @@ function KeywordsSection({ open, onOpenChange }: { open: boolean; onOpenChange(o
   const regenerate = () => {
     if (confirm('핵심 용어를 다시 만들까요? 직접 찾은 용어는 그대로 둡니다.')) void start();
   };
-  const failed = !kw.running && kw.job?.status === 'error' && !isCancelled(kw.job);
+  const generating = starting || kw.running;
+  const showGeneration = generating || !!kw.loadError || !!startError || kw.job?.status === 'error';
 
   return (
     <OverviewSection
@@ -306,31 +402,25 @@ function KeywordsSection({ open, onOpenChange }: { open: boolean; onOpenChange(o
       open={open}
       onOpenChange={onOpenChange}
       sectionRef={sectionRef}
+      notice={(termsError || showGeneration) && (
+        <>
+          {termsError && <RetryNotice onRetry={() => void reload()} label="다시 불러오기">용어를 불러오지 못했습니다. {termsError}</RetryNotice>}
+          <GenerationNotice label="핵심 용어" generation={generation} />
+        </>
+      )}
       actions={
         <>
           <button className={smallIconBtnCls} aria-label="키워드 사전 복사" title="복사" disabled={!terms?.length} onClick={copyAll}>
             <Copy size={14} />
           </button>
-          <button className={smallIconBtnCls} aria-label="핵심 용어 다시 만들기" title="핵심 용어 다시 만들기" disabled={kw.running} onClick={regenerate}>
+          <button className={smallIconBtnCls} aria-label="핵심 용어 다시 만들기" title="핵심 용어 다시 만들기" disabled={generating || !kw.loaded} onClick={regenerate}>
             <RotateCw size={14} />
           </button>
         </>
       }
     >
-      {kw.running && (
-        <div className="mb-2">
-          <JobBar job={kw.job} onCancel={() => void kw.cancel()} />
-        </div>
-      )}
-      {failed && (
-        <div className="mb-2 flex items-center gap-2 text-[13px] text-danger">
-          <span className="min-w-0 flex-1">{kw.job?.error ?? '핵심 용어를 만들지 못했습니다'}</span>
-          <button className={smallBtnCls} onClick={() => void start()}>
-            다시 시도
-          </button>
-        </div>
-      )}
-      {terms !== null && !terms.length && !kw.running && (
+      {termsLoading && terms === null && !showGeneration && <Spinner text="용어를 불러오는 중…" />}
+      {terms !== null && !terms.length && !termsLoading && !termsError && !showGeneration && (
         <p className="text-[12.5px] leading-relaxed text-fg-muted">
           {paper.field === null ? '분야를 확인하면 핵심 용어를 자동으로 만듭니다.' : "PDF나 번역에서 용어를 드래그한 뒤 '용어'를 누르면 여기에 모입니다."}
         </p>
@@ -424,74 +514,47 @@ function splitSummary(md: string): { tldr: string; rest: string } {
 
 function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: SectionId, on: boolean): void }) {
   const { paper } = usePaper();
-  const toast = useToast();
+  const { artifact, error, load } = useArtifact(paper.id, 'summary');
   const copy = useCopy();
-  const { artifact, load } = useArtifact(paper.id, 'summary');
-  const h = useJob('summary', { onFinish: () => void load() });
-
-  const start = useCallback(async () => {
-    try {
-      const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/summary`, { method: 'POST' });
-      h.attach(jobId);
-    } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
-    }
-  }, [paper.id, h.attach, toast]);
+  const generation = useOverviewGeneration('summary', load);
+  const { h, start, startError, starting } = generation;
 
   // The first time this panel shows a paper without a summary, make one.
   useEffect(() => {
-    if (paper.field === null) return;
+    if (paper.field === null || error) return;
     if (artifact !== null || !h.loaded || h.running || h.job?.status === 'error' || autoSummaryStarted.has(paper.id)) return;
-    autoSummaryStarted.add(paper.id);
     void start();
-  }, [artifact, h.loaded, h.running, h.job?.status, paper.id, paper.field, start]);
+  }, [artifact, error, h.loaded, h.running, h.job?.status, paper.id, paper.field, start]);
 
   const source = h.running ? h.text : (artifact?.content ?? '');
   const { tldr, rest } = useMemo(() => splitSummary(source), [source]);
+  const generating = starting || h.running;
+  const showGeneration = generating || !!h.loadError || !!startError || h.job?.status === 'error';
 
   const regenerate = () => {
     if (confirm('요약을 다시 만들까요?')) void start();
   };
-  const actions = (label: string, body: string) => (
-    <>
-      <button className={smallIconBtnCls} aria-label={`${label} 복사`} title="복사" disabled={!body} onClick={() => copy(body)}>
-        <Copy size={14} />
-      </button>
-      <button className={smallIconBtnCls} aria-label="요약 다시 만들기" title="다시 만들기" disabled={h.running} onClick={regenerate}>
-        <RotateCw size={14} />
-      </button>
-    </>
+  const copyAction = (label: string, body: string) => (
+    <button className={smallIconBtnCls} aria-label={`${label} 복사`} title="복사" disabled={!body || h.running} onClick={() => copy(body)}>
+      <Copy size={14} />
+    </button>
   );
 
   let status: ReactNode = null;
-  if (!h.running && !artifact) {
-    if (h.job?.status === 'error' && !isCancelled(h.job)) {
-      status = (
-        <div className="flex items-center gap-2 text-[13px] text-danger">
-          <span className="min-w-0 flex-1">{h.job.error ?? '요약을 만들지 못했습니다'}</span>
-          <button className={smallBtnCls} onClick={() => void start()}>
-            다시 시도
-          </button>
-        </div>
-      );
-    } else if (isCancelled(h.job)) {
-      status = (
-        <div className="flex items-center gap-2 text-[13px] text-fg-muted">
-          <span className="min-w-0 flex-1">요약을 멈췄습니다</span>
-          <button className={smallBtnCls} onClick={() => void start()}>
-            요약 만들기
-          </button>
-        </div>
-      );
-    } else if (paper.field === null && artifact === null) {
+  if (!generating && !error && !showGeneration) {
+    if (artifact === undefined) {
+      status = <Spinner text="요약을 불러오는 중…" />;
+    } else if (artifact === null && paper.field === null) {
       status = (
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           <span className="min-w-0 flex-1">분야를 확인하면 요약을 자동으로 만듭니다.</span>
-          <button className={smallBtnCls} onClick={() => void start()}>지금 만들기</button>
+          <button className={smallBtnCls} disabled={!h.loaded} onClick={() => void start()}>지금 만들기</button>
         </div>
       );
     } else if (artifact === null) {
       status = <Spinner text="요약 준비 중…" />;
+    } else if (!tldr) {
+      status = <p className="text-[13px] text-fg-muted">저장된 3줄 요약이 없습니다. 아래에서 자세한 요약을 펼쳐 보세요.</p>;
     }
   }
   const badge = artifact && !h.running && (
@@ -502,16 +565,30 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
 
   return (
     <>
-      <OverviewSection id="tldr" title="3줄 요약" open={open.tldr} onOpenChange={(on) => setOpen('tldr', on)} actions={actions('3줄 요약', tldr)}>
-        {tldr ? <Markdown text={tldr} /> : h.running ? <Spinner text="요약 작성 중…" /> : status}
+      <OverviewSection
+        id="tldr"
+        title="3줄 요약"
+        open={open.tldr}
+        onOpenChange={(on) => setOpen('tldr', on)}
+        actions={
+          <>
+            {copyAction('3줄 요약', tldr)}
+            <button className={smallIconBtnCls} aria-label="요약 다시 만들기" title="다시 만들기" disabled={generating || !h.loaded} onClick={regenerate}>
+              <RotateCw size={14} />
+            </button>
+          </>
+        }
+        notice={(error || showGeneration) && (
+          <>
+            {error && <RetryNotice label="다시 불러오기" onRetry={() => void load()}>요약을 불러오지 못했습니다. {error.message}</RetryNotice>}
+            <GenerationNotice label="요약" generation={generation} />
+          </>
+        )}
+      >
+        {tldr ? <Markdown text={tldr} /> : status}
         {tldr && badge}
       </OverviewSection>
-      <OverviewSection id="summary" title="요약" open={open.summary} onOpenChange={(on) => setOpen('summary', on)} actions={actions('요약', rest)}>
-        {h.running && (
-          <div className="mb-2">
-            <JobBar job={h.job} onCancel={() => void h.cancel()} />
-          </div>
-        )}
+      <OverviewSection id="summary" title="자세한 요약" open={open.summary} onOpenChange={(on) => setOpen('summary', on)} actions={copyAction('자세한 요약', rest)}>
         {rest && (
           <Clamp maxPx={320}>
             <Markdown text={rest} />
@@ -530,116 +607,147 @@ type Discussion = ReturnType<typeof useDiscussion>;
 /** The paper's discussion threads (not explanation cards) and the PDF's 설명·질문 requests. `onActivity` runs on every send. */
 function useDiscussion(onActivity: () => void) {
   const { paper } = usePaper();
-  const { pendingAsk, takePendingAsk } = useViewer();
+  const { discussion, dispatchDiscussion, requestAsk } = useViewer();
+  const { destination: currentId, entries: requests } = discussion;
   const toast = useToast();
   const [threads, setThreads] = useState<ThreadDto[] | null>(null);
-  const [currentId, setCurrentId] = useState<string | null>(null);
-  /** The model for a discussion that does not exist yet. */
+  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [listAttempt, retryThreads] = useState(0);
   const [pendingModel, setPendingModel] = useState<ModelSpec | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [managing, setManaging] = useState(false);
+  const operation = useRef(false);
+  const activeRequest = useRef<number | null>(null);
   const chat = useThreadChat((t) => setThreads((list) => list && list.map((x) => (x.id === t.id ? t : x))));
-  const { load, clear } = chat;
-  const handledRef = useRef(new Set<number>());
+  const { load, clear, send, busy, loading, loadError } = chat;
+  const selectThread = useCallback((id: string | null) => {
+    dispatchDiscussion({ type: 'select', id });
+    if (id === null) clear();
+    else void load(id).catch(() => { /* useThreadChat exposes the latest load error */ });
+  }, [dispatchDiscussion, clear, load]);
 
   useEffect(() => {
-    let alive = true;
-    api<ThreadDto[]>(`/api/papers/${paper.id}/threads`)
-      .then(async (list) => {
-        if (!alive) return;
-        setThreads(list);
-        if (list[0]) {
-          setCurrentId(list[0].id);
-          await load(list[0].id);
-        }
-      })
-      .catch((e: unknown) => {
-        if (!alive) return;
-        setThreads([]);
-        toast((e as Error).message, { tone: 'error' });
-      });
-    return () => {
-      alive = false;
-    };
-  }, [paper.id, load, toast]);
+    const ac = new AbortController();
+    setThreadsError(null);
+    void api<ThreadDto[]>(`/api/papers/${paper.id}/threads`, { signal: ac.signal }).then((list) => {
+      if (ac.signal.aborted) return;
+      setThreads(list);
+      selectThread(list[0]?.id ?? null);
+    }).catch((e: unknown) => {
+      if (!ac.signal.aborted) setThreadsError((e as Error).message);
+    });
+    return () => ac.abort();
+  }, [paper.id, listAttempt, selectThread]);
 
-  const createThread = async (): Promise<ThreadDto> => {
+  const createThread = useCallback(async (fromDraft: boolean) => {
     const t = await api<ThreadDto>(`/api/papers/${paper.id}/threads`, { method: 'POST', json: { model: pendingModel } });
     setThreads((list) => [t, ...(list ?? [])]);
-    setCurrentId(t.id);
-    return t;
-  };
+    dispatchDiscussion({ type: 'select', id: t.id, fromDraft });
+    if (fromDraft) {
+      setDrafts((previous) => {
+        if (!previous['']) return previous;
+        const { '': draft, ...rest } = previous;
+        return { ...rest, [t.id]: draft };
+      });
+    }
+    return t.id;
+  }, [dispatchDiscussion, paper.id, pendingModel]);
 
+  const next = requests.find((request) => request.status === 'queued');
   const currentThread = threads?.find((t) => t.id === currentId) ?? null;
+  const locked = busy || managing || next !== undefined;
+  const sendDisabled = locked || loading || loadError !== null || threads === null;
+  const draftKey = currentId ?? '';
 
-  const changeModel = async (model: ModelSpec | null) => {
-    if (!currentThread) {
-      setPendingModel(model);
+  // First persist the request in the viewer, then issue it against its captured destination.
+  // The ref also protects the effect against overlapping renders before React publishes `busy`.
+  useEffect(() => {
+    if (!next || next.destination === undefined || threads === null || busy || activeRequest.current !== null || operation.current) return;
+    const { nonce, ask, destination } = next;
+    if (destination !== null && !threads.some((thread) => thread.id === destination)) {
+      dispatchDiscussion({ type: 'finish', nonce, error: '받을 토론이 삭제되었습니다.' });
       return;
     }
-    try {
-      const t = await api<ThreadDto>(`/api/threads/${currentThread.id}`, { method: 'PATCH', json: { model } });
-      setThreads((list) => list && list.map((x) => (x.id === t.id ? t : x)));
-    } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
+    if (currentId !== destination) {
+      selectThread(destination);
+      return;
     }
-  };
-
-  const send = (ask: AskInput) => {
+    if (loading || loadError !== null) return;
+    activeRequest.current = nonce;
+    dispatchDiscussion({ type: 'start', nonce });
     onActivity();
-    void chat.send(currentId ?? (async () => (await createThread()).id), ask);
-  };
+    void send(destination ?? (() => createThread(true)), ask, { retainFailure: false }).then((error) => {
+      activeRequest.current = null;
+      dispatchDiscussion({ type: 'finish', nonce, error });
+    });
+  }, [next, threads, busy, managing, currentId, loading, loadError, createThread, dispatchDiscussion, onActivity, selectThread, send]);
 
-  // Requests from the PDF (설명 / 질문 / 그림 설명) arrive through the viewer context.
   useEffect(() => {
-    if (!pendingAsk || chat.busy || threads === null) return;
-    const { nonce, ...ask } = pendingAsk;
-    takePendingAsk(nonce);
-    if (handledRef.current.has(nonce)) return;
-    handledRef.current.add(nonce);
-    send(ask);
-    // `send` is recreated every render and reads current state; only these inputs should retrigger.
-  }, [pendingAsk, chat.busy, threads]);
+    if (next) onActivity();
+  }, [next, onActivity]);
 
-  const newThread = async () => {
+  const manage = async (work: () => Promise<void>) => {
+    if (locked || operation.current) return;
+    operation.current = true;
+    setManaging(true);
     try {
-      await createThread();
-      clear();
+      await work();
     } catch (e) {
       toast((e as Error).message, { tone: 'error' });
+    } finally {
+      operation.current = false;
+      setManaging(false);
     }
   };
 
-  const selectThread = (tid: string) => {
-    setCurrentId(tid);
-    void load(tid).catch((e: unknown) => toast((e as Error).message, { tone: 'error' }));
-  };
-
-  const deleteThread = async () => {
-    if (!currentId || !confirm('이 토론을 지울까요?')) return;
-    try {
+  return {
+    threads, threadsError, currentId, currentThread, pendingModel, chat, requests, locked, sendDisabled,
+    retryThreads: () => retryThreads((a) => a + 1),
+    reloadMessages: () => { if (currentId) selectThread(currentId); },
+    selectThread: (id: string) => { if (!locked && !operation.current) selectThread(id); },
+    retryRequest: (request: DiscussionRequest) => dispatchDiscussion({
+      type: 'retry',
+      nonce: request.nonce,
+      destination: request.destination && !threads?.some((thread) => thread.id === request.destination) ? currentId : undefined,
+    }),
+    dismissRequest: (nonce: number) => dispatchDiscussion({ type: 'dismiss', nonce }),
+    draft: drafts[draftKey] ?? '',
+    setDraft: (value: string) => setDrafts((previous) => ({ ...previous, [draftKey]: value })),
+    ask: (question: string) => requestAsk({ action: 'ask', question }),
+    changeModel: (model: ModelSpec | null) => manage(async () => {
+      if (!currentThread) setPendingModel(model);
+      else {
+        const t = await api<ThreadDto>(`/api/threads/${currentThread.id}`, { method: 'PATCH', json: { model } });
+        setThreads((list) => list && list.map((x) => (x.id === t.id ? t : x)));
+      }
+    }),
+    newThread: () => manage(async () => {
+      await createThread(currentId === null);
+      clear();
+    }),
+    deleteThread: () => manage(async () => {
+      if (!currentId || !confirm('이 토론을 지울까요?')) return;
       await api(`/api/threads/${currentId}`, { method: 'DELETE' });
       const rest = (threads ?? []).filter((t) => t.id !== currentId);
       setThreads(rest);
-      clear();
-      setCurrentId(rest[0]?.id ?? null);
-      if (rest[0]) await load(rest[0].id);
-    } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
-    }
+      selectThread(rest[0]?.id ?? null);
+    }),
   };
-
-  return { threads, currentId, currentThread, pendingModel, chat, send, changeModel, newThread, selectThread, deleteThread };
 }
 
 const threadText = (items: ChatItem[]) =>
   items
-    .filter((m) => m.content)
-    .map((m) => `**${m.role === 'user' ? '나' : 'AI'}**: ${m.content}`)
+    .filter((m) => m.content && !m.streaming && !m.error)
+    .map((m) => {
+      const quote = m.quote ? `\n${m.quote.split('\n').map((line) => `> ${line}`).join('\n')}` : '';
+      return `**${m.role === 'user' ? '나' : 'AI'}**: ${m.content}${m.page === null ? '' : ` (p.${m.page})`}${quote}`;
+    })
     .join('\n\n');
 
 function DiscussionSection({ talk, open, onOpenChange }: { talk: Discussion; open: boolean; onOpenChange(on: boolean): void }) {
   const { jumpToPage } = useViewer();
   const copy = useCopy();
-  const { threads, currentId, chat } = talk;
+  const { threads, currentId, chat, locked, requests } = talk;
 
   return (
     <OverviewSection
@@ -647,12 +755,23 @@ function DiscussionSection({ talk, open, onOpenChange }: { talk: Discussion; ope
       title="토론"
       open={open}
       onOpenChange={onOpenChange}
+      notice={(talk.threadsError || chat.loadError || (!open && requests.length > 0)) && (
+        <>
+          {talk.threadsError && <RetryNotice onRetry={talk.retryThreads}>토론 목록을 불러오지 못했습니다. {talk.threadsError}</RetryNotice>}
+          {chat.loadError && <RetryNotice onRetry={talk.reloadMessages}>메시지를 불러오지 못했습니다. {chat.loadError}</RetryNotice>}
+          {!open && !!requests.length && (
+            <button className={smallGhostBtnCls} onClick={() => onOpenChange(true)}>
+              {requests.some((request) => request.status === 'failed') ? '실패한 토론 요청 확인' : '진행 중인 토론 요청 확인'}
+            </button>
+          )}
+        </>
+      )}
       actions={
         <>
-          <button className={smallIconBtnCls} aria-label="토론 복사" title="복사" disabled={!chat.items.length} onClick={() => copy(threadText(chat.items))}>
+          <button className={smallIconBtnCls} aria-label="토론 복사" title="복사" disabled={locked || chat.loading || !!chat.loadError || !chat.items.some((m) => m.content)} onClick={() => copy(threadText(chat.items))}>
             <Copy size={14} />
           </button>
-          <button className={smallIconBtnCls} aria-label="새 토론" title="새 토론" disabled={chat.busy} onClick={() => void talk.newThread()}>
+          <button className={smallIconBtnCls} aria-label="새 토론" title="새 토론" disabled={locked || threads === null} onClick={() => void talk.newThread()}>
             <Plus size={15} />
           </button>
         </>
@@ -665,10 +784,10 @@ function DiscussionSection({ talk, open, onOpenChange }: { talk: Discussion; ope
             aria-label="토론 선택"
             className="pr-input truncate pl-8"
             value={currentId ?? ''}
-            disabled={chat.busy || !threads?.length}
+            disabled={locked || !threads?.length}
             onChange={(e) => talk.selectThread(e.target.value)}
           >
-            {!threads?.length && <option value="">토론 없음</option>}
+            {!threads?.length && <option value="">{threads === null ? '토론 목록을 확인하는 중' : '새 토론'}</option>}
             {threads?.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.title}
@@ -678,15 +797,19 @@ function DiscussionSection({ talk, open, onOpenChange }: { talk: Discussion; ope
           <ChevronDown size={14} aria-hidden className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-muted" />
         </div>
         {currentId && (
-          <button className={smallIconBtnCls} aria-label="토론 삭제" title="토론 삭제" disabled={chat.busy} onClick={() => void talk.deleteThread()}>
+          <button className={smallIconBtnCls} aria-label="토론 삭제" title="토론 삭제" disabled={locked} onClick={() => void talk.deleteThread()}>
             <Trash2 size={14} />
           </button>
         )}
       </div>
-      {!chat.items.length ? (
-        <p className="mt-3 text-[13px] leading-relaxed text-fg-muted">
-          논문에 대해 물어보세요. PDF에서 글을 선택해 설명·질문을 누르거나, {ALT_KEY} 드래그로 고른 영역에서 설명을 눌러도 됩니다.
-        </p>
+      {chat.loading || (threads === null && !talk.threadsError) ? (
+        <Spinner text="토론을 불러오는 중…" />
+      ) : !chat.items.length ? (
+        threads !== null && !chat.loadError && !requests.length && (
+          <p className="mt-3 text-[13px] leading-relaxed text-fg-muted">
+            논문에 대해 물어보세요. PDF에서 글을 선택해 설명·질문을 누르거나, {ALT_KEY} 드래그로 고른 영역에서 설명을 눌러도 됩니다.
+          </p>
+        )
       ) : (
         <ul className="mt-3 flex flex-col gap-4">
           {chat.items.map((m) => (
@@ -694,6 +817,47 @@ function DiscussionSection({ talk, open, onOpenChange }: { talk: Discussion; ope
           ))}
         </ul>
       )}
+      {!!requests.length && (
+        <ol className="mt-3 space-y-2" aria-label="토론 요청">
+          {requests.map((request) => (
+            <li key={request.nonce} className="rounded-lg border border-line bg-sunken px-3 py-2 text-[12px] text-fg-muted">
+              <RequestStatus request={request} talk={talk} onJump={jumpToPage} />
+            </li>
+          ))}
+        </ol>
+      )}
     </OverviewSection>
+  );
+}
+
+function RequestStatus({ request, talk, onJump }: { request: DiscussionRequest; talk: Discussion; onJump(n: number): void }) {
+  const { ask, destination, status } = request;
+  const thread = talk.threads?.find((t) => t.id === destination);
+  const target = thread?.title ?? (destination === null ? '새 토론' : destination === undefined ? '토론 확인 중' : '삭제된 토론');
+  const label = ask.question || (ask.action === 'figure' ? '그림 설명 요청' : '설명 요청');
+  return (
+    <>
+      <p className="font-medium" role={status === 'failed' ? 'alert' : 'status'}>
+        {target} · {status === 'failed' ? `실패: ${request.error}` : status === 'sending' ? '생성 중…' : '대기 중'}
+        {status !== 'sending' && ask.page !== undefined && <PageChip page={ask.page} onJump={onJump} />}
+      </p>
+      {status !== 'sending' && (
+        <>
+          <p className="whitespace-pre-wrap break-words text-fg">{label}</p>
+          {ask.quote && <details className="mt-1"><summary className="cursor-pointer">선택한 인용문</summary><blockquote className="whitespace-pre-wrap break-words">{ask.quote}</blockquote></details>}
+          {ask.imageDataUrl && <img className="mt-1 max-h-16 max-w-full rounded" src={ask.imageDataUrl} alt="선택한 그림" />}
+        </>
+      )}
+      {status !== 'sending' && (
+        <div className="mt-1 flex gap-2">
+          {status === 'failed' && (
+            <button className={smallBtnCls} disabled={talk.threads === null} onClick={() => talk.retryRequest(request)}>
+              {destination && !thread ? '현재 토론으로 보내기' : '다시 시도'}
+            </button>
+          )}
+          <button className={smallGhostBtnCls} onClick={() => talk.dismissRequest(request.nonce)}>요청 지우기</button>
+        </div>
+      )}
+    </>
   );
 }

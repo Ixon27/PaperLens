@@ -22,9 +22,10 @@ export function AssistantBubble({ m }: { m: ChatItem }) {
   const copy = useCopy();
   return (
     <li className="text-[14px] text-fg">
-      {m.content ? <Markdown text={m.content} /> : m.streaming && <div className="animate-pulse text-fg-dim">생성 중…</div>}
-      {m.error && <div className="mt-1 text-[12.5px] text-danger">{m.error}</div>}
-      {m.content && !m.streaming && (
+      {m.content && <Markdown text={m.content} />}
+      {m.streaming && <div className="animate-pulse text-fg-dim" role="status">생성 중…</div>}
+      {m.error && <div className="mt-1 text-[12.5px] text-danger" role="alert">{m.error}</div>}
+      {m.content && !m.streaming && !m.error && (
         <div className="mt-1 flex items-center gap-1">
           <button className={smallIconBtnCls} aria-label="답변 복사" title="복사" onClick={() => copy(m.content)}>
             <Copy size={13} />

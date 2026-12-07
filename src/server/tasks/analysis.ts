@@ -1,10 +1,14 @@
-import { getPaper, putArtifact } from '../db';
-import { startJob } from '../jobs';
-import { resolveModel, runLlm, type ModelSpec } from '../llm/index';
+import { createHash } from 'node:crypto';
+import { ANALYSIS_PARTS, type AnalysisPartId, type AnalysisStatusDto } from '../../shared/analysis';
+import { analysisPartModels, claimAnalysisDraft, commitAnalysis, latestAnalysisJob, readAnalysisDraft, saveAnalysisPart, type AnalysisParts } from '../analysis-persistence';
+import { getArtifact, getPaper, madeByOf } from '../db';
+import { HttpError } from '../http-error';
+import { activeJob, startJob } from '../jobs';
+import { resolveModel, runLlm } from '../llm/index';
 import { paperSystem } from '../pdf/context';
 import { fill, loadPrompt } from '../prompts';
 import { getSettings } from '../settings';
-import { resolveField, type FieldId } from '../../shared/fields';
+import { resolveField } from '../../shared/fields';
 import { fieldPrompt } from '../fields';
 
 export const RETRY_SUFFIX = '\n\n(다시. 설명하지 말고 위 #### 소제목을 글자 그대로 쓴 본문만 출력하라.)';
@@ -23,12 +27,6 @@ const RENAMED: Record<string, string> = {
   '내 연구에 쓸 지점': '연구 적용',
 };
 const RETIRED_SUBHEADING = /^#{5,6}\s+공부 단어장\s*$/;
-
-export interface AnalysisMeta {
-  field: FieldId;
-  callsDone: number;
-  by: ModelSpec;
-}
 
 const FENCE = /^\s*(```|~~~)/;
 const HEADING = /^####\s+(.+)$/;
@@ -81,67 +79,125 @@ export function orderSections(parts: string[]): string {
     .join('\n\n');
 }
 
-/** Start (or reuse) the structured analysis job (three calls at once); returns the job id. */
-export function startAnalysis(paperId: string): string {
-  return startJob(paperId, 'analysis', async (ctx) => {
-    const paper = getPaper(paperId);
-    if (!paper) throw new Error('논문을 찾을 수 없습니다');
+export function getAnalysisStatus(paperId: string): AnalysisStatusDto {
+  const saved = getArtifact(paperId, 'analysis');
+  const draft = readAnalysisDraft(paperId);
+  const job = activeJob(paperId, 'analysis') ?? latestAnalysisJob(paperId);
+  return {
+    saved: saved ? {
+      content: orderSections([saved.content]), meta: JSON.parse(saved.meta), by: madeByOf(saved), updatedAt: saved.updated_at,
+    } : null,
+    draft: draft ? {
+      content: orderSections(ANALYSIS_PARTS.flatMap((id) => draft.parts[id]?.text ?? [])),
+      field: draft.input.field, requested: draft.input.requested,
+      callsDone: Object.keys(draft.parts).length, partModels: analysisPartModels(draft.parts),
+    } : null,
+    job: job ? { id: job.id, kind: 'analysis', status: job.status, progress: job.progress, message: job.message, error: job.error } : null,
+  };
+}
+
+function hasSection(text: string): boolean {
+  let fenced = false;
+  let section = false;
+  for (const line of text.split('\n')) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    const heading = !fenced && HEADING.exec(line);
+    if (heading) {
+      const title = sectionTitle(heading[1]);
+      section = title.length > 0 && !RETIRED.some((name) => title.startsWith(name));
+    } else if (section && line.trim() && !RETIRED_SUBHEADING.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Never replace the saved artifact until every identified part of this draft is complete. */
+export function startAnalysis(paperId: string, expectedJobId: string | null, restart = false): string {
+  const active = activeJob(paperId, 'analysis');
+  if (active) return active.id;
+  if ((latestAnalysisJob(paperId)?.id ?? null) !== expectedJobId) {
+    throw new HttpError(409, '분석 상태가 바뀌었습니다. 다시 불러와 주세요.');
+  }
+  const paper = getPaper(paperId);
+  if (!paper) throw new HttpError(404, '논문을 찾을 수 없습니다');
+  const draft = restart ? null : readAnalysisDraft(paperId);
+  const field = draft?.input.field ?? resolveField(paper.field, paper.field_suggested);
+  const system = paperSystem({ ...paper, field });
+  const source = createHash('sha256').update(system).digest('hex');
+  if (draft && draft.input.source !== source) {
+    throw new HttpError(409, '논문 원문이 바뀌어 이전 초안을 이어 쓸 수 없습니다. 새로 분석해 주세요.');
+  }
+  const input = draft?.input ?? (() => {
     const settings = getSettings();
-    const requested = resolveModel('heavy', settings);
+    return { field, source, requested: resolveModel('heavy', settings), readerContext: settings.readerContext };
+  })();
+  const { requested, readerContext } = input;
+  const parts: AnalysisParts = draft?.parts ?? {};
+  const missing = ANALYSIS_PARTS.filter((id) => !parts[id]);
 
-    const P = loadPrompt('analysis');
-    const field = resolveField(paper.field, paper.field_suggested);
-    const head = fill(P.COMMON, { title: paper.title, context: settings.readerContext });
-    const system = paperSystem(paper);
+  return startJob(paperId, 'analysis', async (ctx) => {
+    claimAnalysisDraft(paperId, ctx.jobId, input, draft?.jobId ?? null);
 
-    // Three calls stream at once, so the live text is rebuilt from their parts instead of appended.
-    const parts = ['', '', ''];
-    const completed = [false, false, false];
+    // Calls stream concurrently. Previous successful parts seed the live text but are not run again.
+    const text = ANALYSIS_PARTS.map((id) => parts[id]?.text ?? '');
+    let done = ANALYSIS_PARTS.length - missing.length;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const showText = () => {
       timer = undefined;
-      ctx.setText(parts.filter(Boolean).join('\n\n'));
+      ctx.setText(text.filter(Boolean).join('\n\n'));
     };
     const scheduleText = () => {
       timer ??= setTimeout(showText, TEXT_THROTTLE_MS);
     };
 
-    const runCall = async (j: number) => {
-      let by = requested;
-      const prompt = head + '\n\n---\n\n' + fill(P['CALL ' + j], {
+    const P = loadPrompt('analysis');
+    const head = fill(P.COMMON, { title: paper.title, context: readerContext });
+    const runCall = async (id: AnalysisPartId) => {
+      const prompt = head + '\n\n---\n\n' + fill(P['CALL ' + id], {
         methods: fieldPrompt(field, 'METHODS'),
         results: P['RESULTS:default'],
         review_methods: P['METHODS:review'],
         review_results: P['RESULTS:review'],
       });
-      const call = async (p: string) => {
-        parts[j - 1] = '';
-        const onDelta = (t: string) => {
-          parts[j - 1] += t;
-          scheduleText();
-        };
-        const result = await runLlm({ system, prompt: p, profile: 'heavy', model: requested, signal: ctx.signal, onDelta });
-        by = result.by;
-        return result.text;
+      const call = (prompt: string) => {
+        text[id - 1] = '';
+        return runLlm({
+          system, prompt, profile: 'heavy', model: requested, signal: ctx.signal,
+          onDelta: (delta) => {
+            if (ctx.signal.aborted) return;
+            text[id - 1] += delta;
+            scheduleText();
+          },
+        });
       };
-      let out = await call(prompt);
-      if (!out.includes('####')) out = await call(prompt + RETRY_SUFFIX);
-      parts[j - 1] = out.trim();
-      completed[j - 1] = true;
-      const done = completed.filter(Boolean).length;
-      const meta: AnalysisMeta = { field, callsDone: done, by };
-      putArtifact(paperId, 'analysis', orderSections(parts.filter((_, i) => completed[i])), meta, by);
-      // Codex has no deltas: the finished part is authoritative.
+      let result = await call(prompt);
+      ctx.signal.throwIfAborted();
+      if (!hasSection(result.text)) {
+        result = await call(prompt + RETRY_SUFFIX);
+        ctx.signal.throwIfAborted();
+        if (!hasSection(result.text)) throw new Error(`분석 ${id}번 부분의 응답 형식이 올바르지 않습니다.`);
+      }
+      const part = { text: result.text.trim(), by: result.by };
+      saveAnalysisPart(paperId, ctx.jobId, id, part);
+      parts[id] = part;
+      text[id - 1] = part.text;
       scheduleText();
-      ctx.progress(done / 3, done < 3 ? `분석 ${done}/3 완료` : '분석 완료');
+      ctx.progress(++done / ANALYSIS_PARTS.length, `분석 ${done}/${ANALYSIS_PARTS.length} 완료`);
     };
 
-    ctx.progress(0, '분석 세 부분을 동시에 작성 중…');
-    const settled = await Promise.allSettled([1, 2, 3].map(runCall));
+    showText();
+    ctx.progress(done / ANALYSIS_PARTS.length, missing.length ? `남은 ${missing.length}부분 작성 중…` : '분석 저장 중…');
+    const settled = await Promise.allSettled(missing.map(runCall));
     clearTimeout(timer);
-    ctx.setText(orderSections(parts.filter(Boolean)));
-    if (ctx.signal.aborted) throw new Error('취소됨');
-    const failure = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    const content = orderSections(ANALYSIS_PARTS.flatMap((id) => parts[id]?.text ?? []));
+    ctx.setText(content);
+    ctx.signal.throwIfAborted();
+    const failure = settled.find((r) => r.status === 'rejected');
     if (failure) throw failure.reason;
+    commitAnalysis(paperId, ctx.jobId, content, field, parts);
   });
 }

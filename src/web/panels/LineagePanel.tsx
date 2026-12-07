@@ -6,18 +6,19 @@ import type { MadeBy } from '../../shared/models';
 import { api } from '../api';
 import { AiUsageNotice } from '../components/AiUsageNotice';
 import { primaryBtnCls, smallBtnCls } from '../components/Dialog';
-import { JobBar } from '../components/JobBar';
+import { isCancelled, JobBar } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { reducedMotion } from '../components/motion';
-import { useToast } from '../components/Toast';
 import { ToggleChips } from '../figures/controls';
 import { LibraryButton, useImportPaper } from '../pdf/CitationPopover';
 import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
 import type { LineageDto, LineageNodeDto, LineageRole } from '../types';
+import { JobLookupFeedback, ResultLoadFeedback } from './ResultFeedback';
 import { useGraphFullscreen } from './useGraphFullscreen';
+import { useResultData } from './useResultData';
 
 type Response = { lineage: LineageDto | null; by: MadeBy | null; updatedAt: string | null };
 type FlowNode = Node<{ work: LineageNodeDto }, 'lineage'>;
@@ -62,36 +63,23 @@ function LineageInner() {
   const { paper } = usePaper();
   const { pdfMode, setPdfMode, tab } = useViewer();
   const { fitView } = useReactFlow();
-  const toast = useToast();
-  const [result, setResult] = useState<Response | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [generationError, setGenerationError] = useState<string | null>(null);
   const [active, setActive] = useState(() => new Set(roleLabels));
   const [selected, setSelected] = useState<string | null>(null);
   const [strand, setStrand] = useState<number | null>(null);
   const graphRef = useRef<HTMLDivElement>(null);
   const { expanded, setExpanded, container, button } = useGraphFullscreen();
   useEffect(() => { if (tab !== 'lineage') setExpanded(false); }, [tab, setExpanded]);
-  const load = useCallback(async () => {
-    try {
-      setResult(await api<Response>(`/api/papers/${paper.id}/lineage`));
-      setLoadError(null);
-    } catch (e) {
-      setLoadError((e as Error).message);
-    } finally {
-      setLoaded(true);
-    }
-  }, [paper.id]);
+  const read = useCallback((signal: AbortSignal) => api<Response>(`/api/papers/${paper.id}/lineage`, { signal }), [paper.id]);
+  const result = useResultData(read);
   useEffect(() => {
-    setResult(null);
-    setLoaded(false);
-    setLoadError(null);
+    setGenerationError(null);
     setSelected(null);
     setStrand(null);
-    void load();
-  }, [load]);
-  const job = useJob('lineage', { onFinish: (j) => { if (j.status === 'done') void load(); } });
-  const lineage = result?.lineage ?? null;
+  }, [paper.id]);
+  const job = useJob('lineage', { onFinish: (j) => { if (j.status === 'done') result.reload(); } });
+  const lineage = result.data?.lineage ?? null;
   const visible = useMemo(() => lineage?.nodes.filter((n) => !n.role || active.has(ROLES[n.role].label)) ?? [], [lineage, active]);
   const highlighted = useMemo(() => {
     if (selected) {
@@ -137,13 +125,20 @@ function LineageInner() {
     fit();
     return () => { observer.disconnect(); window.clearTimeout(timer); };
   }, [tab, pdfMode, expanded, lineage, active, fitView]);
+  const canGenerate = result.data !== undefined && !result.loading && result.error === null && job.loaded && !job.running && !starting;
+  const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
   const generate = async () => {
+    if (!canGenerate) return;
     if (lineage && !confirm('계보를 다시 만들까요? 기존 결과는 새로 바뀝니다.')) return;
+    setStarting(true);
+    setGenerationError(null);
     try {
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/lineage`, { method: 'POST' });
       job.attach(jobId);
     } catch (e) {
-      toast((e as Error).message, { tone: 'error' });
+      setGenerationError((e as Error).message);
+    } finally {
+      setStarting(false);
     }
   };
   const chosen = visible.find((n) => n.id === selected);
@@ -155,17 +150,19 @@ function LineageInner() {
       {lineage && <div className="flex flex-wrap items-center gap-2">
         <button className={smallBtnCls} onClick={() => setPdfMode(big ? 'split' : 'full-panel')}>{big ? 'PDF와 함께 보기' : '크게 보기'}</button>
         <button ref={button} className={smallBtnCls} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>{expanded ? '닫기 (Esc)' : '전체 화면'}</button>
-        <button className={smallBtnCls} disabled={job.running} onClick={() => void generate()}>다시 만들기</button>
+        <button className={smallBtnCls} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : generationFailed ? '다시 생성' : '다시 만들기'}</button>
         <span className="rounded-md bg-sunken px-2 py-1 text-[11px] text-fg-muted">{lineage.source === 'openalex' ? 'OpenAlex' : '추출한 참고문헌'}</span>
-        <ModelBadge by={result?.by ?? null} />
-        {result?.updatedAt && <span className="text-[11px] text-fg-dim">{result.updatedAt.slice(0, 10)}</span>}
+        <ModelBadge by={result.data?.by ?? null} />
+        {result.data?.updatedAt && <span className="text-[11px] text-fg-dim">{result.data.updatedAt.slice(0, 10)}</span>}
       </div>}
-      <JobBar job={job.job} onCancel={() => void job.cancel()} label="계보 생성 중…" />
+      {generationError ? <p role="alert" className="text-[13px] text-danger">계보 생성 실패: {generationError}</p>
+        : <JobBar job={job.job} onCancel={() => void job.cancel()} label="계보 생성 중…" />}
+      <ResultLoadFeedback label="계보" loading={result.loading} error={result.error} reload={result.reload} />
+      <JobLookupFeedback job={job} showLoading={!result.loading && !result.error} />
     </div>
-    {loadError && <div role="alert" className="p-6 text-[13px] text-danger">{loadError} <button className={smallBtnCls} onClick={() => void load()}>다시 불러오기</button></div>}
-    {!loadError && !lineage && loaded && !job.running && <div className="p-6 text-[13px] text-fg-muted">
+    {!lineage && result.data && !result.error && !job.running && <div className="p-6 text-[13px] text-fg-muted">
       <p>이 논문이 기대고 있는 선행 연구와 이어간 후속 연구를 실제 인용 데이터로 그립니다.</p>
-      <button className={`${primaryBtnCls} mt-3`} onClick={() => void generate()}>계보 만들기</button>
+      <button className={`${primaryBtnCls} mt-3`} disabled={!canGenerate} onClick={() => void generate()}>{starting ? '요청 중…' : generationFailed ? '다시 생성' : '계보 만들기'}</button>
     </div>}
     {lineage && <div className={`flex flex-col gap-3 p-3 ${big || expanded ? 'min-h-0 flex-1' : ''}`}>
       <div className={expanded ? 'max-h-24 shrink-0 overflow-y-auto' : ''}><Markdown text={lineage.summary} /></div>

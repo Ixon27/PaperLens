@@ -3,11 +3,21 @@ import { displayPath, FILE_MANAGER } from '../labels';
 import { inputCls, smallBtnCls, smallGhostBtnCls } from './Dialog';
 import { useToast } from './Toast';
 
+export function SettingsGroup({ title, note, children }: { title: string; note: string; children: ReactNode }) {
+  return (
+    <section className="mt-6 border-t border-line pt-4 first:mt-0 first:border-0 first:pt-0">
+      <h3 className="text-[14px] font-semibold text-fg">{title}</h3>
+      <p className="mb-3 text-[12px] leading-relaxed text-fg-muted">{note}</p>
+      <div>{children}</div>
+    </section>
+  );
+}
+
 export function SettingsSection({ title, children, note, action }: { title: string; children: ReactNode; note?: ReactNode; action?: ReactNode }) {
   return (
     <section className="mt-6 first:mt-0">
       <div className="mb-2 flex min-h-5 items-center justify-between gap-2">
-        <h3 className="text-[12px] font-semibold text-fg-muted">{title}</h3>
+        <h4 className="text-[12px] font-semibold text-fg-muted">{title}</h4>
         {action}
       </div>
       <div className="divide-y divide-line rounded-xl border border-line bg-surface">{children}</div>
@@ -33,9 +43,9 @@ export function SettingsRow({
   return (
     <div className="px-4 py-3">
       <div className="flex items-center gap-3">
-        <label htmlFor={labelFor} className="flex-1 text-[13px] font-medium text-fg">
-          {label}
-        </label>
+        {labelFor
+          ? <label htmlFor={labelFor} className="flex-1 text-[13px] font-medium text-fg">{label}</label>
+          : <span className="flex-1 text-[13px] font-medium text-fg">{label}</span>}
         {aside}
       </div>
       {description && <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">{description}</p>}
@@ -46,12 +56,14 @@ export function SettingsRow({
 
 /** Desktop: native folder chooser. Web: a plain path field. */
 export function VaultPicker({
+  id,
   value,
   onChange,
   disabled,
   home,
   onBusyChange,
 }: {
+  id: string;
   value: string | null;
   onChange(value: string | null): void;
   disabled?: boolean;
@@ -64,6 +76,7 @@ export function VaultPicker({
   if (!desktop) {
     return (
       <input
+        id={id}
         className={inputCls}
         placeholder="/Users/이름/Obsidian/볼트"
         value={value ?? ''}
@@ -99,7 +112,7 @@ export function VaultPicker({
       </button>
       {value && (
         <button className={`${smallGhostBtnCls} shrink-0`} disabled={disabled || choosing} onClick={() => onChange(null)}>
-          연결 해제
+          경로 지우기
         </button>
       )}
     </div>

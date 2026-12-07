@@ -14,6 +14,9 @@ export interface JobHandle {
   running: boolean;
   /** The latest job of this kind has been looked up (`job` null then means there is none). */
   loaded: boolean;
+  /** Failure to read the job list, distinct from a job's own error. */
+  loadError: string | null;
+  retryLoad(): void;
   /** Follow a job that was just started (or is already running). */
   attach(jobId: string): void;
   cancel(): Promise<void>;
@@ -30,9 +33,11 @@ export function useJob(
   const { paper } = usePaper();
   const [job, setJobState] = useState<JobDto | null>(null);
   const [text, setText] = useState('');
-  const [loaded, setLoaded] = useState(false);
+  const [lookup, setLookup] = useState<{ paperId: string; kind: JobKind; error: string | null } | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const jobRef = useRef<JobDto | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
+  const scopeRef = useRef<{ paperId: string; kind: JobKind } | null>(null);
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
 
@@ -43,8 +48,11 @@ export function useJob(
 
   const attach = useCallback(
     (jobId: string) => {
+      const scope = scopeRef.current;
+      if (!scope || scope.paperId !== paper.id || scope.kind !== kind) return;
       unsubRef.current?.();
       setText('');
+      if (jobRef.current?.id !== jobId) setJob({ id: jobId, kind, status: 'queued', progress: 0, message: null, error: null });
       unsubRef.current = subscribeJob(jobId, (event, data) => {
         const cur = jobRef.current;
         if (event === 'snapshot') {
@@ -72,33 +80,47 @@ export function useJob(
         handlersRef.current.onEvent?.(event, data);
       });
     },
-    [setJob],
+    [paper.id, kind, setJob],
   );
 
   useEffect(() => {
-    let cancelled = false;
+    scopeRef.current = { paperId: paper.id, kind };
     setJob(null);
     setText('');
-    setLoaded(false);
-    void api<Snapshot[]>(`/api/papers/${paper.id}/jobs`).then((list) => {
-      if (cancelled) return;
-      const latest = list.find((j) => j.kind === kind);
-      if (latest) {
-        setJob({ id: latest.id, kind: latest.kind, status: latest.status, progress: latest.progress, message: latest.message, error: latest.error });
-        if (latest.status === 'running' || latest.status === 'queued') attach(latest.id);
-      }
-      setLoaded(true);
-    });
     return () => {
-      cancelled = true;
+      scopeRef.current = null;
       unsubRef.current?.();
       unsubRef.current = null;
     };
-  }, [paper.id, kind, attach, setJob]);
+  }, [paper.id, kind, setJob]);
+
+  const retryLoad = useCallback(() => setAttempt((value) => value + 1), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const previous = jobRef.current;
+    setLookup(null);
+    void api<Snapshot[]>(`/api/papers/${paper.id}/jobs`, { signal: controller.signal }).then((list) => {
+      if (controller.signal.aborted) return;
+      // Do not replace a job we attached to (or advanced) while the lookup was in flight.
+      if (jobRef.current === previous) {
+        const latest = list.find((j) => j.kind === kind);
+        if (latest) {
+          setJob({ id: latest.id, kind: latest.kind, status: latest.status, progress: latest.progress, message: latest.message, error: latest.error });
+          if (latest.status === 'running' || latest.status === 'queued') attach(latest.id);
+        }
+      }
+      setLookup({ paperId: paper.id, kind, error: null });
+    }).catch((error: Error) => {
+      if (!controller.signal.aborted) setLookup({ paperId: paper.id, kind, error: error.message });
+    });
+    return () => controller.abort();
+  }, [paper.id, kind, attempt, attach, setJob]);
 
   const cancel = useCallback(async () => {
     if (job) await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' });
   }, [job]);
 
-  return { job, text, running: job?.status === 'running' || job?.status === 'queued', loaded, attach, cancel };
+  const current = lookup?.paperId === paper.id && lookup.kind === kind ? lookup : null;
+  return { job, text, running: job?.status === 'running' || job?.status === 'queued', loaded: current !== null && current.error === null, loadError: current?.error ?? null, retryLoad, attach, cancel };
 }

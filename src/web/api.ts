@@ -1,4 +1,11 @@
-/** JSON fetch; throws Error(body.error) on non-2xx. Pass `json` to send a JSON body. */
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+/** JSON fetch; throws ApiError on non-2xx. Pass `json` to send a JSON body. */
 export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
   const { json, ...rest } = init;
   const headers = new Headers(rest.headers);
@@ -15,7 +22,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
   }
   if (!res.ok) {
     const msg = data && typeof data === 'object' && 'error' in data ? String(data.error) : `요청 실패 (${res.status})`;
-    throw new Error(msg);
+    throw new ApiError(res.status, msg);
   }
   return data as T;
 }

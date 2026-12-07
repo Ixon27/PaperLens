@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { PdfHighlighter, PdfLoader, type Highlight, type PdfHighlighterUtils, type PdfScaleValue } from 'react-pdf-highlighter-extended';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ChevronLeft, ChevronRight, Minus, Plus, Scan } from 'lucide-react';
@@ -15,6 +15,7 @@ import { CitationPopover, type PopoverPos } from './CitationPopover';
 import { ExplainLayer } from './ExplainLayer';
 import { hitTest, rangesFor, showSync } from './syncHighlight';
 import { ALT_KEY } from '../labels';
+import './reading.css';
 
 /** Nearest sibling text-layer span (pdf.js interleaves `<br>`s between lines). */
 function siblingSpan(el: Element, dir: 'prev' | 'next'): HTMLElement | null {
@@ -183,6 +184,28 @@ export function PdfPane() {
   const [explain, setExplain] = useState<{ viewer: PDFViewer; host: HTMLDivElement } | null>(null);
   const [cite, setCite] = useState<{ hit: CiteHit; pos: PopoverPos } | null>(null);
   const closeCite = useCallback(() => setCite(null), []);
+  const citationOpen = cite !== null;
+  const citeViewer = explain?.viewer;
+
+  useLayoutEffect(() => {
+    if (!citationOpen || !citeViewer) return;
+    const viewport = citeViewer.container;
+    const width = viewport.clientWidth;
+    const height = viewport.clientHeight;
+    const resize = new ResizeObserver(() => {
+      if (viewport.clientWidth !== width || viewport.clientHeight !== height) closeCite();
+    });
+    resize.observe(viewport);
+    viewport.addEventListener('scroll', closeCite, { passive: true });
+    citeViewer.eventBus.on('scalechanging', closeCite);
+    citeViewer.eventBus.on('rotationchanging', closeCite);
+    return () => {
+      resize.disconnect();
+      viewport.removeEventListener('scroll', closeCite);
+      citeViewer.eventBus.off('scalechanging', closeCite);
+      citeViewer.eventBus.off('rotationchanging', closeCite);
+    };
+  }, [citationOpen, citeViewer, closeCite]);
 
   // Capture phase: a citation that is also a pdf.js internal link must open the popover instead of jumping.
   const onPaneClick = (e: React.MouseEvent<HTMLDivElement>) => {

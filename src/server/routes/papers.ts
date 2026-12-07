@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { isFieldId, type FieldId } from '../../shared/fields';
+import { hasComparisonBodyText } from '../../shared/comparison';
 import { PATHS } from '../config';
 import { db, getArtifact, getPaper, isTranslatable, madeByOf, now, parseAuthors, refreshFts, tx, type BlockRow, type PaperRow } from '../db';
 import { latestJobs, snapshotOf, type JobRow } from '../jobs';
@@ -14,7 +15,8 @@ import { deletePaper } from '../tasks/delete-paper';
 import { suggestField, type FieldSuggestion } from '../tasks/suggest-field';
 import type { MadeBy } from '../../shared/models';
 import { searchPapers } from '../paper-search';
-import { folderInput } from '../folders';
+import { folderInput, undoImportedMoves } from '../folders';
+import { analysisSaveStatus } from '../analysis-persistence';
 
 export const papers = new Hono();
 
@@ -26,7 +28,7 @@ function fieldInput(v: unknown): FieldId | null {
 
 const fieldSuggestions = new Map<string, Promise<FieldSuggestion>>();
 
-export function paperStatus(paperId: string) {
+export function paperStatus(paperId: string, jobs: readonly JobRow[]) {
   const blocks = db.prepare('SELECT is_ref, text, kind FROM blocks WHERE paper_id=?').all(paperId) as Pick<BlockRow, 'is_ref' | 'text' | 'kind'>[];
   const done = (db.prepare('SELECT COUNT(*) AS n FROM translations WHERE paper_id=?').get(paperId) as { n: number }).n;
   const kinds = new Set(
@@ -34,9 +36,12 @@ export function paperStatus(paperId: string) {
   );
   return {
     analysis: kinds.has('analysis'),
+    analysisState: analysisSaveStatus(paperId),
+    analysisRunning: jobs.some((job) => job.kind === 'analysis' && (job.status === 'queued' || job.status === 'running')),
     mindmap: kinds.has('mindmap'),
     translation: { done, total: blocks.filter(isTranslatable).length },
     blockCount: blocks.length,
+    comparisonText: blocks.some((block) => !block.is_ref && hasComparisonBodyText(block.text)),
   };
 }
 
@@ -68,7 +73,7 @@ function paperDto(p: PaperRow) {
     starred: p.starred === 1,
     readStatus: p.read_status,
     folderId: p.folder_id,
-    status: paperStatus(p.id),
+    status: paperStatus(p.id, jobs),
     // Running job first; otherwise the latest import job so its final message (e.g. "no OA PDF") stays visible.
     job: jobDto(running ?? (importJob && !p.pdf_file ? importJob : null)),
   };
@@ -87,6 +92,16 @@ papers.post('/papers/import', async (c) => {
     throw new HttpError(400, 'DOI, arXiv 또는 OpenAlex 링크가 아닙니다');
   }
   return c.json(await importFromInput(body.input, fieldInput(body.field), folderInput(body.folderId)));
+});
+
+papers.post('/papers/import/undo-moves', async (c) => {
+  const body = await c.req.json<{ tokens?: unknown }>().catch(() => { throw new HttpError(400, '올바른 JSON 실행 취소 요청을 보내세요'); });
+  const tokens = body?.tokens;
+  if (!Array.isArray(tokens) || !tokens.length || tokens.some((token) => typeof token !== 'string' || !token.trim()) ||
+      new Set(tokens).size !== tokens.length) {
+    throw new HttpError(400, '실행 취소할 가져오기 이동을 지정하세요');
+  }
+  return c.json({ restored: undoImportedMoves(tokens) });
 });
 
 papers.post('/papers/:id/pdf/fetch', (c) => c.json(retryPaperPdf(c.req.param('id'))));
@@ -132,6 +147,14 @@ papers.put('/papers/folder', async (c) => {
     return paperIds.map((id) => paperDto(getPaper(id)!));
   });
   return c.json(updated);
+});
+
+papers.post('/papers/:id/opened', (c) => {
+  const id = c.req.param('id');
+  if (!db.prepare('UPDATE papers SET last_opened_at=? WHERE id=?').run(now(), id).changes) {
+    throw new HttpError(404, '논문을 찾을 수 없습니다');
+  }
+  return c.json({ ok: true });
 });
 
 papers.get('/papers/:id', (c) => {

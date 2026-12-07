@@ -6,13 +6,14 @@ import { buildAppIcon } from './build-app-icon.mjs';
 import { buildLibraryGlass } from './build-library-glass.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-// Each installer is built on its own OS and CPU: the canvas addon is a per-platform binary.
+// Cross-stage the JS bundle for an existing signed Mac shell only when its locked ARM64 runtime is supplied.
+const macRuntime = process.env.PAPERLENS_MAC_ARM64_RUNTIME;
 const NATIVE_CANVAS = {
   'darwin-arm64': '@napi-rs/canvas-darwin-arm64',
   'darwin-x64': '@napi-rs/canvas-darwin-x64',
   'win32-x64': '@napi-rs/canvas-win32-x64-msvc',
 };
-const nativePackage = NATIVE_CANVAS[`${process.platform}-${process.arch}`];
+const nativePackage = NATIVE_CANVAS[macRuntime ? 'darwin-arm64' : `${process.platform}-${process.arch}`];
 if (!nativePackage) throw new Error('macOS(ARM64·Intel) 또는 Windows(x64)에서 해당 플랫폼의 앱을 빌드하세요.');
 if (!existsSync(join(root, 'dist/index.html'))) throw new Error('웹 빌드가 없습니다. 먼저 npm run build를 실행하세요.');
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -34,8 +35,12 @@ await Promise.all([
   build({ ...esm, entryPoints: ['src/desktop/backend.ts'], outfile: join(output, 'backend.mjs') }),
   build({ ...common, format: 'cjs', external: ['electron'], entryPoints: ['src/desktop/preload.ts'], outfile: join(output, 'preload.cjs') }),
 ]);
-if (process.platform === 'darwin') buildLibraryGlass(join(output, 'library-glass.node'));
-await buildAppIcon();
+if (macRuntime) {
+  cpSync(join(macRuntime, 'library-glass.node'), join(output, 'library-glass.node'));
+} else {
+  if (process.platform === 'darwin') buildLibraryGlass(join(output, 'library-glass.node'));
+  await buildAppIcon();
+}
 
 // electron-builder always includes production dependencies. A separate, minimal
 // application manifest makes that inclusion explicit, never the developer's repo.
@@ -45,10 +50,12 @@ for (const directory of ['dist', 'prompts']) cpSync(join(root, directory), join(
 if (existsSync(join(root, 'LICENSE'))) cpSync(join(root, 'LICENSE'), join(staged, 'LICENSE'));
 
 const dependencies = {};
+const locked = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')).packages;
 for (const name of ['pdfjs-dist', '@napi-rs/canvas', nativePackage]) {
-  const source = join(root, 'node_modules', name);
+  const source = join(macRuntime && name === nativePackage ? macRuntime : root, 'node_modules', name);
   if (!existsSync(join(source, 'package.json'))) throw new Error(`런타임 의존성이 없습니다: ${name}. 해당 아키텍처에서 npm ci를 실행하세요.`);
   const dependency = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
+  if (dependency.version !== locked[`node_modules/${name}`]?.version) throw new Error(`런타임 버전이 잠금 파일과 다릅니다: ${name}@${dependency.version}`);
   dependencies[name] = dependency.version;
   const destination = join(staged, 'node_modules', name);
   mkdirSync(destination, { recursive: true });
@@ -60,4 +67,4 @@ writeFileSync(join(staged, 'package.json'), JSON.stringify({
   author: manifest.author ?? 'Ixon27', license: manifest.license ?? 'MIT',
   type: 'module', main: 'build-desktop/main.mjs', dependencies,
 }, null, 2) + '\n');
-console.log(`데스크톱 빌드 준비 완료 (${process.arch}): ${staged}`);
+console.log(`데스크톱 빌드 준비 완료 (${macRuntime ? 'darwin-arm64' : process.arch}): ${staged}`);

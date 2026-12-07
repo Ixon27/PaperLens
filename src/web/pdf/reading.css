@@ -1,0 +1,32 @@
+/* Selection tip positioning is based on the visible PDF viewport, not the zoomed page. */
+.pdf-pane { container-type: inline-size; }
+
+.pdf-pane .PdfHighlighter__tip-container:has(> .pr-selection-tip) {
+  left: var(--pr-selection-left, 8px) !important;
+  top: var(--pr-selection-top, 0px) !important;
+  max-width: min(420px, var(--pr-selection-width, calc(100cqw - 16px)));
+}
+
+.pr-selection-tip {
+  max-width: 100%;
+  max-height: var(--pr-selection-height, 100%);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.pr-selection-tip > .pr-selection-body,
+.pr-reading-term > :first-child {
+  max-width: 100%;
+}
+
+.pr-reading-term { overflow-wrap: anywhere; }
+
+.pr-explain-card { container-type: inline-size; }
+.pr-explain-card[hidden] { display: none; }
+
+@container (max-width: 300px) {
+  .pr-explain-card .pr-explain-header { gap: 2px; padding-inline: 6px; }
+  .pr-explain-card .pr-explain-header > button { padding-inline: 5px; }
+  .pr-explain-card .pr-explain-body { padding-inline: 10px; }
+  .pr-explain-card .pr-explain-confirm { right: 4px; }
+}

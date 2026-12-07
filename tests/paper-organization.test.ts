@@ -7,7 +7,7 @@ vi.mock('../src/server/config', () => ({
   EMAIL: null,
 }));
 
-import { db, getPaper, refreshFts } from '../src/server/db';
+import { db, getPaper, putArtifact, refreshFts } from '../src/server/db';
 import { HttpError } from '../src/server/http-error';
 import { papers } from '../src/server/routes/papers';
 import { highlights } from '../src/server/routes/highlights';
@@ -25,7 +25,7 @@ const patch = (body: unknown) => jsonRequest('/papers/a', 'PATCH', body);
 const search = async (query: string) => {
   const response = await app.request(`/api/papers?q=${encodeURIComponent(query)}`);
   expect(response.status).toBe(200);
-  return response.json() as Promise<{ id: string; searchMatch: { source: string; snippet: string; highlightId: string | null; page: number | null } }[]>;
+  return response.json() as Promise<{ id: string; searchMatch: { source: string; snippet: string; highlightId: string | null; page: number | null; blockIdx?: number; quote?: string } }[]>;
 };
 const position = { boundingRect: { pageNumber: 3, x1: 1, y1: 1, x2: 20, y2: 10, width: 100, height: 100 }, rects: [] };
 
@@ -46,6 +46,16 @@ describe('explicit paper organization', () => {
     expect(await response.json()).toMatchObject({ starred: false, readStatus: 'unread' });
     expect(getPaper('a')).toMatchObject({ starred: 0, read_status: 'unread', last_opened_at: expect.any(String) });
     expect(await (await app.request('/api/papers')).json()).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'a', starred: false, readStatus: 'unread' })]));
+  });
+
+  it('reports a running analysis separately from an available saved result', async () => {
+    const select = async () => (await (await app.request('/api/papers')).json()).find((paper: { id: string }) => paper.id === 'a').status;
+    db.prepare("INSERT INTO jobs(id,paper_id,kind,status,created_at,updated_at) VALUES('analysis-a','a','analysis','running','x','x')").run();
+    expect(await select()).toMatchObject({ analysis: false, analysisState: 'none', analysisRunning: true });
+    putArtifact('a', 'analysis', 'Saved synthetic analysis', { callsDone: 3 }, null);
+    expect(await select()).toMatchObject({ analysis: true, analysisState: 'complete', analysisRunning: true });
+    db.prepare("UPDATE jobs SET status='done' WHERE id='analysis-a'").run();
+    expect(await select()).toMatchObject({ analysis: true, analysisState: 'complete', analysisRunning: false });
   });
 
   it('updates both flags independently, supports every state, and preserves flags on metadata edits', async () => {
@@ -74,13 +84,41 @@ describe('explicit paper organization', () => {
   });
 });
 
-describe('library annotation search', () => {
-  it.each([['Quantum', 'title'], ['Lovelace', 'authors'], ['resonator', 'body']])('retains original %s matching with a plain-text snippet', async (query, source) => {
+describe('library paper and annotation search', () => {
+  it.each([['Quantum', 'title'], ['Lovelace', 'authors']])('retains original %s matching with a plain-text snippet', async (query, source) => {
     const rows = await search(query);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: 'a', searchMatch: { source, highlightId: null, page: null } });
     expect(rows[0].searchMatch.snippet.toLowerCase()).toContain(query.toLowerCase());
     expect(rows[0].searchMatch.snippet).not.toMatch(/[\u0001\u0002]/);
+  });
+
+  it.each([['resonat', 'resonator'], ['measurements resonator', 'resonator measurements']])('maps %s to the real PDF block and literal quote', async (query, quote) => {
+    const rows = await search(query);
+    expect(rows).toEqual([expect.objectContaining({ id: 'a', searchMatch: {
+      source: 'body', snippet: 'Calibrated resonator measurements', highlightId: null, page: 1, blockIdx: 0, quote,
+    } })]);
+  });
+
+  it('does not invent locations for cross-page or no-longer-present FTS matches', async () => {
+    db.prepare("INSERT INTO blocks(paper_id,idx,page,text,lines,page_w,page_h) VALUES('a',12,3,'Additional temperature observations','[]',100,100)").run();
+    refreshFts('a');
+    expect((await search('temperature'))[0].searchMatch).toMatchObject({ page: 3, blockIdx: 12, quote: 'temperature' });
+    const crossPage = (await search('resonator temperature'))[0].searchMatch;
+    expect(crossPage).toMatchObject({ source: 'body', page: null });
+    expect(crossPage).not.toHaveProperty('quote');
+    db.prepare('DELETE FROM blocks WHERE paper_id=? AND idx=?').run('a', 12);
+    expect((await search('temperature'))[0].searchMatch).toMatchObject({ source: 'body', page: null });
+  });
+
+  it('supplies comparison preflight text readiness rather than merely checking the block count', async () => {
+    db.prepare('UPDATE papers SET pdf_file=? WHERE id=?').run('fixture.pdf', 'a');
+    const readiness = async () => (await (await app.request('/api/papers')).json()).find((paper: { id: string }) => paper.id === 'a');
+    expect(await readiness()).toMatchObject({ hasPdf: true, status: { comparisonText: true } });
+    db.prepare('UPDATE blocks SET is_ref=1 WHERE paper_id=?').run('a');
+    expect(await readiness()).toMatchObject({ hasPdf: true, status: { comparisonText: false, blockCount: 1 } });
+    db.prepare('UPDATE blocks SET is_ref=0, text=? WHERE paper_id=?').run('1 2 3 4 5 6 7 8 9 0 a', 'a');
+    expect(await readiness()).toMatchObject({ hasPdf: true, status: { comparisonText: false } });
   });
 
   it('immediately reflects note creation, editing, clearing and deletion without refreshing paper FTS', async () => {

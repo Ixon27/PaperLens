@@ -52,11 +52,10 @@ interface Marker {
   block: BlockDto;
 }
 
-/** A marker's spot in the PDF scroll content, and its page's horizontal extent. */
+/** A marker's spot in the PDF scroll content, and its page width. */
 interface Spot {
   left: number;
   top: number;
-  pageLeft: number;
   pageWidth: number;
 }
 
@@ -78,6 +77,10 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
   const [size, setSize] = useState(readSize);
   const [tick, setTick] = useState(0);
+  const markerButtons = useRef(new Map<string, HTMLButtonElement>());
+  const origin = useRef<{ id: string; marker: string } | null>(null);
+  const requestedMarker = useRef<string | null>(null);
+  const [horizontalScroll, setHorizontalScroll] = useState(0);
   /** Page images for cards created this session whose explanation is still to be written (null: no image). */
   const autoStart = useRef(new Map<string, string | null>());
 
@@ -138,7 +141,7 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
         left = Math.max(d.offsetLeft + 2, d.offsetLeft + x1 * sx - 30);
         top = d.offsetTop + y1 * sy - 26;
       }
-      out.set(m.id, { left, top, pageLeft: d.offsetLeft, pageWidth: d.clientWidth });
+      out.set(m.id, { left, top, pageWidth: d.clientWidth });
     }
     return out;
     // `tick` stands for the page layout read here.
@@ -146,18 +149,46 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
 
   const byId = useMemo(() => new Map([...explanations.values()].map((e) => [e.id, e])), [explanations]);
 
-  const show = useCallback((id: string) => {
+  const show = useCallback((id: string, marker: string) => {
+    origin.current = { id, marker };
+    setHorizontalScroll(viewer.container.scrollLeft);
     setOpenId(id);
     setMounted((list) => (list.includes(id) ? list : [...list, id]));
-  }, []);
+  }, [viewer]);
 
-  const minimize = useCallback(() => setOpenId(null), []);
+  const close = useCallback((id: string) => {
+    const from = origin.current;
+    if (from?.id !== id) return;
+    requestedMarker.current = null;
+    origin.current = null;
+    setOpenId(null);
+    const pane = viewer.container;
+    const marker = markerButtons.current.get(from.marker);
+    (marker ?? pane).focus({ preventScroll: true });
+    if (!marker) return;
+    // Restore a visible focus target, moving only the PDF scroll container as needed.
+    const view = pane.getBoundingClientRect();
+    const rect = marker.getBoundingClientRect();
+    if (rect.top < view.top) pane.scrollTop += rect.top - view.top - 4;
+    else if (rect.bottom > view.top + pane.clientHeight) pane.scrollTop += rect.bottom - view.top - pane.clientHeight + 4;
+    if (rect.left < view.left) pane.scrollLeft += rect.left - view.left - 4;
+    else if (rect.right > view.left + pane.clientWidth) pane.scrollLeft += rect.right - view.left - pane.clientWidth + 4;
+  }, [viewer]);
+
+  useLayoutEffect(() => {
+    if (openId === null) return;
+    const pane = viewer.container;
+    const onScroll = () => setHorizontalScroll(pane.scrollLeft);
+    pane.addEventListener('scroll', onScroll, { passive: true });
+    return () => pane.removeEventListener('scroll', onScroll);
+  }, [openId, viewer]);
 
   const open = async (m: Marker) => {
+    requestedMarker.current = m.id;
     const existing = explanations.get(m.id);
     if (existing) {
-      if (openId === existing.id) minimize();
-      else show(existing.id);
+      if (openId === existing.id) close(existing.id);
+      else show(existing.id, m.id);
       return;
     }
     if (creating.has(m.id)) return;
@@ -167,7 +198,7 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
       const e = await api<ExplanationDto>(`/api/papers/${paper.id}/explanations`, { method: 'POST', json: { anchor: m.anchor } });
       if (!e.answered) autoStart.current.set(e.id, image);
       setExplanations((map) => new Map(map).set(anchorId(e.anchor), e));
-      show(e.id);
+      if (requestedMarker.current === m.id) show(e.id, m.id);
     } catch (err) {
       toast((err as Error).message, { tone: 'error' });
     } finally {
@@ -190,16 +221,16 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
   }, []);
 
   const onDeleted = useCallback((id: string) => {
+    close(id);
     autoStart.current.delete(id);
     setExplanations((map) => new Map([...map].filter(([, e]) => e.id !== id)));
     setMounted((list) => list.filter((x) => x !== id));
-    setOpenId((cur) => (cur === id ? null : cur));
     setBusy((s) => {
       const next = new Set(s);
       next.delete(id);
       return next;
     });
-  }, []);
+  }, [close]);
 
   const setCardBusy = useCallback((id: string, on: boolean) => {
     setBusy((s) => {
@@ -219,10 +250,11 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
   const cardBox = (e: ExplanationDto) => {
     const spot = spots.get(anchorId(e.anchor));
     if (!spot) return null;
-    // Never wider than the page or the pane, so the header buttons stay reachable in a narrow pane.
     const maxWidth = Math.max(0, Math.min(spot.pageWidth, viewer.container.clientWidth) - 16);
     const w = Math.min(size.w, maxWidth);
-    return { left: clamp(spot.left - 12, spot.pageLeft + 8, spot.pageLeft + spot.pageWidth - w - 8), top: spot.top + 32, maxWidth };
+    const minLeft = horizontalScroll + 8;
+    const maxLeft = horizontalScroll + viewer.container.clientWidth - w - 8;
+    return { left: clamp(spot.left - 12, minLeft, Math.max(minLeft, maxLeft)), top: spot.top + 32, maxWidth };
   };
 
   // Bring a card that just opened into view inside the PDF (not by scrolling the window's panes).
@@ -232,7 +264,7 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
     if (openTop === undefined) return;
     const c = viewer.container;
     const top = openTop - 8;
-    const bottom = openTop + size.h + 8;
+    const bottom = openTop + Math.min(size.h, c.clientHeight - 16) + 8;
     if (bottom > c.scrollTop + c.clientHeight) c.scrollTop = Math.min(top, bottom - c.clientHeight);
     else if (top < c.scrollTop) c.scrollTop = top;
     // Only when a card opens, not while it streams or the layout shifts.
@@ -249,14 +281,22 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
         return (
           <button
             key={m.id}
+            ref={(button) => {
+              if (button) markerButtons.current.set(m.id, button);
+              else markerButtons.current.delete(m.id);
+            }}
             className={`absolute grid h-6 w-6 place-items-center rounded-md border shadow-sm transition-colors duration-150 ${
               e?.answered ? 'border-accent/60 bg-accent-soft text-accent' : 'border-line bg-surface/90 text-fg-muted hover:text-fg'
             }`}
             style={{ left: spot.left, top: spot.top }}
             aria-label={label}
             aria-expanded={e !== undefined && openId === e.id}
+            aria-controls={e && mounted.includes(e.id) ? `pdf-explanation-${e.id}` : undefined}
             title={label}
-            onClick={() => void open(m)}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              void open(m);
+            }}
           >
             {spinning ? (
               <span className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />
@@ -280,7 +320,7 @@ export function ExplainLayer({ viewer, host }: { viewer: PDFViewer; host: HTMLEl
             maxWidth={box.maxWidth}
             viewport={viewer.container}
             onResize={onResize}
-            onMinimize={minimize}
+            onMinimize={() => close(id)}
             onDeleted={onDeleted}
             onThread={onThread}
             onBusyChange={(on) => setCardBusy(id, on)}

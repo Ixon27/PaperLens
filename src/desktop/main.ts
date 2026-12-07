@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, safeStorage, session, shell, utilityProcess } from 'electron';
-import type { BrowserWindowConstructorOptions, IpcMainInvokeEvent, MenuItemConstructorOptions, UtilityProcess } from 'electron';
+import type { BrowserWindowConstructorOptions, IpcMainInvokeEvent, MenuItemConstructorOptions, UtilityProcess, WebContents } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -402,8 +402,14 @@ if (!app.requestSingleInstanceLock()) {
     });
     await startBackend();
     const appSession = session.fromPartition('paper-reader');
-    appSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-    appSession.setPermissionCheckHandler(() => false);
+    // Chromium maps a sanitized write with a user gesture to this permission only.
+    // Clipboard reads, writes without a gesture, and all other permissions stay denied.
+    const canWriteClipboard = (contents: WebContents | null, permission: string, isMainFrame: boolean, requester: string) =>
+      permission === 'clipboard-sanitized-write' && contents === window?.webContents && isMainFrame && isAppUrl(requester);
+    appSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+      canWriteClipboard(contents, permission, details.isMainFrame, requestingOrigin));
+    appSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+      callback(canWriteClipboard(contents, permission, details.isMainFrame, details.requestingUrl)));
     appSession.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
       const headers = details.requestHeaders;
       // A redirect must never carry the session credential to a different origin.

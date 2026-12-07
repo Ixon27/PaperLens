@@ -1,14 +1,15 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { Hono } from 'hono';
 import { FIELD_LABELS, isFieldId } from '../../shared/fields';
+import type { ExportPreview, ExportSuggestion, OverwriteConsent } from '../../shared/obsidian-export';
 import { PATHS } from '../config';
 import { db, getArtifact, getPaper, parseAuthors, type PaperRow } from '../db';
 import { attachmentName, buildNote, citekey, pdfVaultPath, type NoteHighlight } from '../export/obsidian';
+import { inspectExportTarget, markdownFiles, PAPERS_FOLDER, prepareNoteWrite, vaultDirectory } from '../export/vault-target';
 import { HttpError } from '../http-error';
 import { imagePath } from '../images';
-import { runLlm } from '../llm';
-import { abstractOrPageOne } from '../pdf/context';
+import { resolveModel, runLlm, validateModelSpec, type LlmResult } from '../llm';
 import { fill, loadPrompt } from '../prompts';
 import { getSettings } from '../settings';
 import { ADDONS, addonKind } from '../tasks/addons';
@@ -20,11 +21,10 @@ function requireVault(): string {
   const vault = getSettings().vaultPath;
   if (!vault) throw new HttpError(400, '설정에서 Obsidian 볼트 폴더를 선택하세요');
   if (!existsSync(vault) || !statSync(vault).isDirectory()) throw new HttpError(400, 'Obsidian 볼트 폴더를 찾을 수 없습니다');
-  return vault;
+  return realpathSync(vault);
 }
 
 const STOPWORDS: Record<string, true> = Object.fromEntries('a an the of in on for and to with by from via using'.split(' ').map((w) => [w, true]));
-const SKIP_DIRS: Record<string, true> = { '.git': true, '.obsidian': true, '.trash': true, MM: true };
 
 function requirePaper(id: string): PaperRow {
   const p = getPaper(id);
@@ -39,19 +39,6 @@ function exportAnalysis(paperId: string): string {
     ...ADDONS.map((id) => getArtifact(paperId, addonKind(id))?.content ?? ''),
   ];
   return parts.filter((part) => part.trim()).join('\n\n');
-}
-
-function walkMd(dir: string, recursive: boolean, skip?: Record<string, true>): string[] {
-  if (!existsSync(dir)) return [];
-  const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (skip?.[e.name] === true) continue;
-    const full = join(dir, e.name);
-    if (e.isDirectory()) {
-      if (recursive) out.push(...walkMd(full, true, skip));
-    } else if (e.isFile() && e.name.endsWith('.md')) out.push(full);
-  }
-  return out;
 }
 
 const normalize = (s: string) => s.replace(/[-_]/g, ' ').toLowerCase();
@@ -88,53 +75,64 @@ function sanitizeTags(line: string): string[] {
     .slice(0, 6);
 }
 
-exportRoutes.post('/papers/:id/export/preview', async (c) => {
+exportRoutes.post('/papers/:id/export/preview', (c) => {
   const paper = requirePaper(c.req.param('id'));
   const vault = requireVault();
-  const papersDir = join(vault, '04_References', 'Papers');
   const key = citekey({ authors: parseAuthors(paper), year: paper.year });
-  let slug = '';
-  let tags: string[] = [];
-  try {
-    const P = loadPrompt('export');
-    const { text: res } = await runLlm({ system: '', prompt: fill(P.SLUG, { title: paper.title, abstract: abstractOrPageOne(paper) }), profile: 'quick' });
-    const lines = res
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    slug = sanitizeSlug(lines[0] ?? '');
-    tags = sanitizeTags(lines[1] ?? '');
-  } catch {
-    slug = '';
-    tags = [];
-  }
-  if (!slug) slug = sanitizeSlug(fallbackSlug(paper.title));
+  const slug = sanitizeSlug(fallbackSlug(paper.title));
   const filename = `${key}${slug ? '-' + slug : ''}.md`;
+  const words = new Set(paper.title.toLowerCase().match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu) ?? []);
+  const tags = sanitizeTags([...words].filter((word) => STOPWORDS[word] !== true).join(','));
+  const target = inspectExportTarget(vault, filename);
 
   const analysis = exportAnalysis(paper.id);
   const haystack = normalize(analysis + '\n' + paper.title);
-  const notes = [
-    ...walkMd(join(vault, '04_References', 'Notes'), true),
-    ...walkMd(papersDir, false),
-  ];
-  const seen = new Set<string>();
+  const seen = new Set<string>([basename(filename, '.md')]);
   const candidates: { name: string; needle: string }[] = [];
-  for (const f of notes) {
-    const name = basename(f, '.md');
-    if (name === basename(filename, '.md') || seen.has(name)) continue;
-    seen.add(name);
-    const needle = normalize(name);
-    if (needle.length >= 4 && haystack.includes(needle)) candidates.push({ name, needle });
+  for (const notes of [markdownFiles(join(vault, '04_References', 'Notes'), true), markdownFiles(join(vault, ...PAPERS_FOLDER), false)]) {
+    for (const file of notes) {
+      const name = basename(file).slice(0, -3);
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const needle = normalize(name);
+      if (needle.length >= 4 && haystack.includes(needle)) candidates.push({ name, needle });
+    }
   }
   candidates.sort((a, b) => b.needle.length - a.needle.length);
 
   return c.json({
     filename,
     tags,
+    target,
     relatedSuggestions: candidates.slice(0, 10).map((x) => x.name),
-    exists: existsSync(join(papersDir, filename)),
     hasAnalysis: !!analysis.trim(),
-  });
+    model: resolveModel('quick'),
+  } satisfies ExportPreview);
+});
+
+exportRoutes.get('/papers/:id/export/target', (c) => {
+  requirePaper(c.req.param('id'));
+  return c.json(inspectExportTarget(requireVault(), c.req.query('filename') ?? ''));
+});
+
+exportRoutes.post('/papers/:id/export/suggest', async (c) => {
+  const paper = requirePaper(c.req.param('id'));
+  const body = await c.req.json<{ model?: unknown }>();
+  const model = validateModelSpec(body?.model);
+  const { SLUG } = loadPrompt('export');
+  const prompt = fill(SLUG, { title: paper.title, abstract: paper.abstract?.trim() ?? '' });
+  let result: LlmResult;
+  try {
+    result = await runLlm({ system: '', prompt, profile: 'quick', model, signal: c.req.raw.signal });
+  } catch {
+    throw new HttpError(502, 'AI 추천을 받지 못했습니다. 모델 설정이나 연결을 확인한 뒤 다시 시도하세요.');
+  }
+  const lines = result.text.split('\n').map((line) => line.trim()).filter(Boolean);
+  const slug = sanitizeSlug(lines[0] ?? '');
+  const tags = sanitizeTags(lines[1] ?? '');
+  if (!slug || !tags.length) throw new HttpError(502, 'AI 추천 형식을 읽을 수 없습니다. 다시 시도하세요.');
+  const key = citekey({ authors: parseAuthors(paper), year: paper.year });
+  return c.json({ filename: `${key}-${slug}.md`, tags, by: result.by } satisfies ExportSuggestion);
 });
 
 interface HighlightRow {
@@ -149,16 +147,9 @@ interface HighlightRow {
 exportRoutes.post('/papers/:id/export', async (c) => {
   const paper = requirePaper(c.req.param('id'));
   const vault = requireVault();
-  const papersDir = join(vault, '04_References', 'Papers');
-  const body = await c.req.json<{ filename?: string; tags?: string[]; relatedNotes?: string[]; overwrite?: boolean }>();
-  const filename = (body.filename ?? '').trim();
-  if (!filename.endsWith('.md') || filename.length <= 3 || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
-    throw new HttpError(400, '파일 이름은 .md 로 끝나야 하고 / 나 .. 를 포함할 수 없습니다');
-  }
-  const target = join(papersDir, filename);
-  const clash = walkMd(vault, true, SKIP_DIRS).find((f) => basename(f) === filename && f !== target);
-  if (clash) throw new HttpError(409, `볼트에 같은 이름의 노트가 이미 있습니다: ${relative(vault, clash)}`);
-  if (existsSync(target) && !body.overwrite) throw new HttpError(409, '이미 있습니다 — 덮어쓰기를 체크하세요');
+  const body = await c.req.json<{ filename?: string; tags?: string[]; relatedNotes?: string[]; overwriteConsent?: OverwriteConsent }>();
+  const filename = typeof body?.filename === 'string' ? body.filename.trim() : '';
+  const writeNote = prepareNoteWrite(vault, filename, body?.overwriteConsent);
 
   const authors = parseAuthors(paper);
   const key = citekey({ authors, year: paper.year });
@@ -167,14 +158,13 @@ exportRoutes.post('/papers/:id/export', async (c) => {
   const rows = db
     .prepare('SELECT id,type,position,text,image_file,note FROM highlights WHERE paper_id=?')
     .all(paper.id) as unknown as HighlightRow[];
-  const attachDir = join(vault, 'Attachments', 'paper-reader');
   const copies: [string, string][] = [];
   const highlights: NoteHighlight[] = rows.map((h) => {
     const pos = JSON.parse(h.position) as { boundingRect?: { pageNumber?: number; y1?: number } };
     let attachment: string | null = null;
     if (h.type === 'area' && h.image_file && existsSync(imagePath(h.image_file))) {
       attachment = attachmentName(key, h.id);
-      copies.push([imagePath(h.image_file), join(attachDir, attachment)]);
+      copies.push([imagePath(h.image_file), attachment]);
     }
     return {
       id: h.id,
@@ -207,9 +197,16 @@ exportRoutes.post('/papers/:id/export', async (c) => {
     relatedNotes: (body.relatedNotes ?? []).map((r) => r.trim()).filter(Boolean),
   });
 
-  mkdirSync(papersDir, { recursive: true });
-  writeFileSync(target, note, 'utf8');
-  if (copies.length) mkdirSync(attachDir, { recursive: true });
-  for (const [from, to] of copies) copyFileSync(from, to);
-  return c.json({ path: target });
+  if (copies.length) {
+    const attachDir = vaultDirectory(vault, ['Attachments', 'paper-reader'], true);
+    for (const [from, name] of copies) {
+      const to = join(attachDir, name);
+      const existing = lstatSync(to, { throwIfNoEntry: false });
+      if (existing && (!existing.isFile() || existing.nlink !== 1)) {
+        throw new HttpError(409, `첨부 파일을 저장할 수 없습니다: ${name}`);
+      }
+      copyFileSync(from, to);
+    }
+  }
+  return c.json({ path: writeNote(note) });
 });

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Config from '../src/server/config';
 import type { ExtractionResult } from '../src/server/pdf/extract';
 
@@ -20,10 +21,18 @@ vi.mock('../src/server/pdf/extract', () => ({ extractBlocks: vi.fn() }));
 
 import { PATHS } from '../src/server/config';
 import { db, getPaper } from '../src/server/db';
+import { HttpError } from '../src/server/http-error';
 import { extractBlocks } from '../src/server/pdf/extract';
+import { sync } from '../src/server/routes/sync';
 import { FORMAT, syncOnce, type Bundle, type BundleRow } from '../src/server/sync/engine';
 import { deviceId } from '../src/server/sync/state';
 import { MemoryTransport } from './fixtures/memory-transport';
+import type { SyncConflictContent, SyncConflictPage } from '../src/shared/sync-conflicts';
+
+const app = new Hono();
+app.onError((error, c) => c.json({ error: error.message }, error instanceof HttpError ? error.status : 500));
+app.route('/api', sync);
+const archive = '/api/sync/conflicts';
 
 const OTHER = 'aaaaaaaaaaaaaaaa';
 const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
@@ -65,11 +74,50 @@ function addLocalPaper(id: string) {
 let transport: MemoryTransport;
 
 afterAll(() => rmSync(PATHS.files, { recursive: true, force: true }));
+afterEach(() => vi.unstubAllEnvs());
 
 beforeEach(() => {
+  vi.stubEnv('PAPER_READER_DESKTOP', '1');
   db.exec('DELETE FROM papers; DELETE FROM folders; DELETE FROM sync_rows; DELETE FROM sync_files; DELETE FROM sync_published; DELETE FROM sync_alias; DELETE FROM sync_conflicts; DELETE FROM sync_meta');
   transport = new MemoryTransport();
   vi.mocked(extractBlocks).mockReset().mockResolvedValue(extraction());
+});
+
+describe('local conflict archive', () => {
+  it('pages newest first, even if a new record is added between requests, and returns exact Unicode content in bounded slices', async () => {
+    const at = '2026-01-01T12:34:56.000Z';
+    const insert = db.prepare(`INSERT INTO sync_conflicts(paper_id,entity,key,version,data,replaced_by,at)
+      VALUES('','folder',?,NULL,?,'newer',?)`);
+    const original = JSON.stringify({ name: '연구', text: '📚'.repeat(35_000) + '끝\n' });
+    const oldest = Number(insert.run('oldest', original, at).lastInsertRowid);
+    for (let i = 0; i < 10; i++) insert.run(`other-${i}`, null, at);
+
+    const first = await app.request(archive);
+    expect(first.headers.get('Cache-Control')).toBe('no-store');
+    const { items, nextBefore } = await first.json() as SyncConflictPage;
+    expect(items.map((item) => item.key)).toEqual(Array.from({ length: 10 }, (_, i) => `other-${9 - i}`));
+    expect(items[0].hasContent).toBe(false);
+    insert.run('arrived-later', null, at);
+
+    const second = await (await app.request(`${archive}?before=${nextBefore}`)).json() as SyncConflictPage;
+    expect(second).toEqual({ items: [expect.objectContaining({ id: oldest, paperId: null, paperTitle: null, itemName: '연구', at, hasContent: true })], nextBefore: null });
+    const chunk = await (await app.request(`${archive}/${oldest}`)).json() as SyncConflictContent;
+    expect(chunk.nextOffset).toBeGreaterThan(0);
+    expect(chunk.text!.length).toBeLessThan(original.length);
+    const tail = await (await app.request(`${archive}/${oldest}?offset=${chunk.nextOffset}`)).json() as SyncConflictContent;
+    expect(tail.nextOffset).toBeNull();
+    expect(chunk.text! + tail.text!).toBe(original);
+    expect(db.prepare('SELECT data FROM sync_conflicts WHERE id=?').get(oldest)).toEqual({ data: original });
+  });
+
+  it('rejects invalid positions and exposes no saved content outside the desktop app', async () => {
+    expect((await app.request(`${archive}?before=-1`)).status).toBe(400);
+    expect((await app.request(`${archive}/1?offset=Infinity`)).status).toBe(400);
+    expect((await app.request(`${archive}/1`)).status).toBe(404);
+    vi.stubEnv('PAPER_READER_DESKTOP', '0');
+    expect((await app.request(archive)).status).toBe(403);
+    expect((await app.request(`${archive}/1`)).status).toBe(403);
+  });
 });
 
 describe('publishing', () => {
@@ -133,6 +181,10 @@ describe('merging another device', () => {
     expect(getPaper('p1')).toBeUndefined();
     expect(existsSync(join(PATHS.pdfs, 'p1.pdf'))).toBe(false);
     expect(db.prepare('SELECT COUNT(*) AS n FROM sync_conflicts').get()).toEqual({ n: 1 });
+    const { items: [entry] } = await (await app.request(archive)).json() as SyncConflictPage;
+    expect(entry).toMatchObject({ paperTitle: 'Local p1', entity: 'paper', hasContent: true });
+    const { text } = await (await app.request(`${archive}/${entry.id}`)).json() as SyncConflictContent;
+    expect(JSON.parse(text!)).toMatchObject({ paper: { _: { title: 'Local p1' } }, highlight: { h1: { note: '첫 메모' } } });
   });
 
   it('keeps an overwritten local edit the other device never saw', async () => {
@@ -154,9 +206,10 @@ describe('merging another device', () => {
     transport.put(`pl1/dev/${OTHER}/paper/p1.json`, bundleOf('p1', [remote('저기서 고친 메모', v(Date.now() + 120_000), seen)]));
     await syncOnce(transport);
     expect(db.prepare('SELECT note FROM highlights WHERE id=?').get('h1')).toEqual({ note: '저기서 고친 메모' });
-    const conflict = db.prepare('SELECT entity, key, data FROM sync_conflicts').get() as { entity: string; key: string; data: string };
-    expect(conflict).toMatchObject({ entity: 'highlight', key: 'h1' });
-    expect(JSON.parse(conflict.data)).toMatchObject({ note: '여기서 고친 메모' });
+    const { items: [entry] } = await (await app.request(archive)).json() as SyncConflictPage;
+    expect(entry).toMatchObject({ paperTitle: 'Local p1', entity: 'highlight', key: 'h1', itemName: '여기서 고친 메모' });
+    const { text } = await (await app.request(`${archive}/${entry.id}`)).json() as SyncConflictContent;
+    expect(JSON.parse(text!)).toMatchObject({ note: '여기서 고친 메모' });
   });
 
   it('waits with a translation until this device has the same block', async () => {
