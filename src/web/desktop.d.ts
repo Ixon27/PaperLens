@@ -1,4 +1,4 @@
-import type { DesktopInfo, LibraryGlassFrames } from '../desktop/protocol';
+import type { DesktopInfo, GlassBridge } from '../desktop/protocol';
 
 export type { DesktopInfo } from '../desktop/protocol';
 
@@ -13,10 +13,7 @@ declare global {
       getTheme(): Promise<'system' | 'light' | 'dark'>;
       setTheme(pref: 'system' | 'light' | 'dark'): Promise<void>;
       onOpenSettings(handler: () => void): () => void;
-      libraryGlass?: {
-        setFrames(frames: LibraryGlassFrames | null): Promise<boolean>;
-        onInvalidated(handler: () => void): () => void;
-      };
+      nativeGlass?: GlassBridge;
     };
   }
 }

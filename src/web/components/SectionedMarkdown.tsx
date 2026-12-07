@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, Copy } from 'lucide-react';
+import { useGlassRegion } from '../state/glass';
 import { iconBtnCls } from './Dialog';
 import { Markdown } from './Markdown';
 import { useCopy } from './Toast';
@@ -12,7 +14,7 @@ export interface Section {
 
 const FENCE = /^\s*(```|~~~)/;
 const HEADING = /^####\s+(.+)$/;
-const TOC_GAP = 12;
+const SECTION_GAP = 12;
 
 /** Split markdown at `####` headings outside code fences. */
 export function splitSections(md: string): Section[] {
@@ -37,78 +39,124 @@ export function splitSections(md: string): Section[] {
   return sections;
 }
 
-/** `####` sections as collapsible cards, with an optional sticky table of contents. */
-export function SectionedMarkdown({ text, nav }: { text: string; nav?: boolean }) {
+export interface SectionNavigation {
+  host: HTMLDivElement | null;
+  scroller: HTMLDivElement | null;
+  flow: RefObject<HTMLDivElement>;
+  active: boolean;
+}
+
+function revealChip(rail: HTMLElement, chip: HTMLElement) {
+  const bounds = rail.getBoundingClientRect();
+  const rect = chip.getBoundingClientRect();
+  if (rect.left < bounds.left || rect.width > bounds.width) rail.scrollLeft += rect.left - bounds.left;
+  else if (rect.right > bounds.right) rail.scrollLeft += rect.right - bounds.right;
+}
+
+/** `####` sections as collapsible cards, with an optional out-of-scroll outline. */
+export function SectionedMarkdown({ text, navigation }: { text: string; navigation?: SectionNavigation }) {
   const sections = useMemo(() => splitSections(text), [text]);
+  const hasNavigation = navigation !== undefined;
+  const outline = useMemo(() => hasNavigation
+    ? sections.flatMap(({ title, body }, index) => title && body ? [{ title, index }] : [])
+    : [], [hasNavigation, sections]);
+  const { host, scroller, flow, active } = navigation ?? {};
+  const showOutline = !!(active && host && scroller && outline.length);
+  const navRef = useGlassRegion('navigation');
+  const id = useId();
   const [closed, setClosed] = useState<Set<number>>(() => new Set());
   const cardRefs = useRef<(HTMLElement | null)[]>([]);
+  const headingRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const contentRef = useRef<HTMLDivElement>(null);
-  const tocRef = useRef<HTMLElement>(null);
-  const scrollerRef = useRef<HTMLElement | null>(null);
-  const edgeSelection = useRef<{ index: number; scrollTop: number } | null>(null);
+  const railRef = useRef<HTMLDivElement>(null);
+  const edgeSelection = useRef<{ index: number; scrollTop: number; sections: Section[] } | null>(null);
+  const [openingForJump, setOpeningForJump] = useState<{ index: number; focus: boolean } | null>(null);
   const [current, setCurrent] = useState<number | null>(null);
   const copy = useCopy();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const content = contentRef.current;
-    const toc = tocRef.current;
-    if (!content || !toc) return;
-    let scroller = content.parentElement;
-    while (scroller && !/^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
-    scrollerRef.current = scroller;
-    const scrollTarget = scroller ?? window;
+    if (!showOutline || !scroller || !content) return;
     let frame = 0;
     const update = () => {
       frame = 0;
-      if (!toc.getClientRects().length) return;
-      const scrollTop = scroller?.scrollTop ?? window.scrollY;
-      const tocBottom = toc.getBoundingClientRect().bottom;
+      const height = scroller.clientHeight;
+      if (!height) return;
+      const scrollTop = scroller.scrollTop;
+      const max = scroller.scrollHeight - height;
+      const viewportTop = scroller.getBoundingClientRect().top + scroller.clientTop;
       const selected = edgeSelection.current;
-      if (selected && Math.abs(scrollTop - selected.scrollTop) < 1) {
+      if (selected?.sections === sections && Math.abs(scrollTop - selected.scrollTop) < 1 &&
+          (scrollTop <= 1 || scrollTop >= max - 1)) {
         const card = cardRefs.current[selected.index]?.getBoundingClientRect();
-        const viewportBottom = scroller?.getBoundingClientRect().bottom ?? window.innerHeight;
-        if (card && card.bottom > tocBottom && card.top < viewportBottom) {
+        if (card && card.bottom > viewportTop && card.top < viewportTop + height) {
           setCurrent(selected.index);
           return;
         }
       }
       edgeSelection.current = null;
-      const top = tocBottom + TOC_GAP + 1;
-      const atEnd = scroller && scrollTop > 0 && scroller.scrollHeight - scroller.clientHeight - scrollTop < 2;
-      let active = cardRefs.current.findIndex(Boolean);
-      for (const [i, card] of cardRefs.current.entries()) {
-        if (!card) continue;
-        if (atEnd || card.getBoundingClientRect().top <= top) active = i;
-        else break;
+      if (max > 1 && scrollTop >= max - 1) {
+        setCurrent(outline[outline.length - 1].index);
+        return;
       }
-      setCurrent(active);
+      // Find the last heading above the reading line without measuring every card.
+      const top = viewportTop + SECTION_GAP + 1;
+      let lo = 1;
+      let hi = outline.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const card = cardRefs.current[outline[mid].index];
+        if (card && card.getBoundingClientRect().top <= top) lo = mid + 1;
+        else hi = mid;
+      }
+      setCurrent(outline[lo - 1].index);
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(update);
     };
     const resize = new ResizeObserver(schedule);
+    resize.observe(scroller);
     resize.observe(content);
-    if (scroller) resize.observe(scroller);
-    scrollTarget.addEventListener('scroll', schedule, { passive: true });
-    schedule();
+    if (flow?.current) resize.observe(flow.current);
+    scroller.addEventListener('scroll', schedule, { passive: true });
+    update();
     return () => {
       cancelAnimationFrame(frame);
       resize.disconnect();
-      scrollTarget.removeEventListener('scroll', schedule);
-      scrollerRef.current = null;
-      edgeSelection.current = null;
+      scroller.removeEventListener('scroll', schedule);
     };
-  }, [nav, sections]);
+  }, [flow, outline, scroller, sections, showOutline]);
 
-  useEffect(() => {
-    const toc = tocRef.current;
-    const chip = toc?.querySelector('[aria-current="location"]');
-    if (!toc || !chip) return;
-    const bounds = toc.getBoundingClientRect();
-    const rect = chip.getBoundingClientRect();
-    if (rect.left < bounds.left) toc.scrollLeft += rect.left - bounds.left - 4;
-    else if (rect.right > bounds.right) toc.scrollLeft += rect.right - bounds.right + 4;
-  }, [current, sections]);
+  useLayoutEffect(() => {
+    const rail = railRef.current;
+    const chip = current === null ? null : chipRefs.current[current];
+    if (!showOutline || !rail || !chip) return;
+    const focused = rail.ownerDocument.activeElement;
+    if (focused !== chip && rail.contains(focused)) return;
+    revealChip(rail, chip);
+  }, [current, outline, showOutline]);
+
+  const jumpTo = useCallback((index: number, focus: boolean) => {
+    const card = cardRefs.current[index];
+    if (!showOutline || !scroller || !card) return;
+    const viewportTop = scroller.getBoundingClientRect().top + scroller.clientTop;
+    const target = scroller.scrollTop + card.getBoundingClientRect().top - viewportTop - SECTION_GAP;
+    const max = scroller.scrollHeight - scroller.clientHeight;
+    scroller.scrollTo({ top: Math.max(0, Math.min(target, max)), behavior: 'instant' });
+    // Several short cards can share the same last attainable scroll position.
+    const scrollTop = scroller.scrollTop;
+    edgeSelection.current = scrollTop <= 1 || scrollTop >= max - 1 ? { index, scrollTop, sections } : null;
+    setCurrent(index);
+    if (focus) headingRefs.current[index]?.focus({ preventScroll: true });
+  }, [scroller, sections, showOutline]);
+
+  useLayoutEffect(() => {
+    if (!openingForJump) return;
+    // Read the new scroll range after an accordion opened, not while it is still collapsed.
+    jumpTo(openingForJump.index, openingForJump.focus);
+    setOpeningForJump(null);
+  }, [jumpTo, openingForJump]);
 
   const setOpen = (i: number, open: boolean) =>
     setClosed((s) => {
@@ -121,44 +169,35 @@ export function SectionedMarkdown({ text, nav }: { text: string; nav?: boolean }
 
   return (
     <div ref={contentRef} className="flex min-w-0 flex-col gap-3">
-      {nav && sections.some((s) => s.title) && (
-        <nav ref={tocRef} aria-label="분석 목차" className="sticky top-0 z-10 -mx-1 flex gap-1.5 overflow-x-auto bg-surface/95 px-1 py-2 backdrop-blur-md">
-          {sections.map((s, i) =>
-            s.title ? (
+      {showOutline && host && createPortal(
+        <nav ref={navRef} aria-label="분석 목차" className="reader-analysis-outline">
+          <span className="reader-analysis-outline-label" aria-hidden="true">목차</span>
+          <div ref={railRef} className="reader-analysis-outline-items">
+            {outline.map(({ title, index }) => (
               <button
-                key={i}
+                key={index}
+                ref={(el) => { chipRefs.current[index] = el; }}
                 type="button"
-                aria-current={current === i ? 'location' : undefined}
-                className={`min-h-7 shrink-0 rounded-full border px-2.5 text-[12px] transition-colors duration-150 ${
-                  current === i ? 'border-accent/40 bg-accent-soft font-medium text-accent' : 'border-line text-fg-muted hover:bg-hover hover:text-fg'
-                }`}
-                onClick={() => {
-                  const toc = tocRef.current;
-                  const card = cardRefs.current[i];
-                  const root = scrollerRef.current;
-                  const viewport = root ?? document.scrollingElement;
-                  if (!toc || !card || !viewport) return;
-                  setOpen(i, true);
-                  const viewportTop = root ? root.getBoundingClientRect().top + root.clientTop : 0;
-                  const target = viewport.scrollTop + card.getBoundingClientRect().top -
-                    (viewportTop + toc.getBoundingClientRect().height + TOC_GAP);
-                  const max = viewport.scrollHeight - viewport.clientHeight;
-                  const top = Math.max(0, Math.min(target, max));
-                  const atEdge = top <= 1 || top >= max - 1;
-                  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-                  viewport.scrollTo({ top, behavior: atEdge || reduced ? 'instant' : 'smooth' });
-                  if (atEdge) {
-                    // Several short sections can share the last attainable scroll position.
-                    edgeSelection.current = { index: i, scrollTop: viewport.scrollTop };
-                    setCurrent(i);
-                  } else edgeSelection.current = null;
+                className="reader-analysis-outline-chip"
+                aria-controls={`${id}-${index}`}
+                aria-current={current === index ? 'location' : undefined}
+                onFocus={(event) => {
+                  if (railRef.current) revealChip(railRef.current, event.currentTarget);
+                }}
+                onClick={(event) => {
+                  const focus = event.detail === 0;
+                  if (closed.has(index)) {
+                    setOpen(index, true);
+                    setOpeningForJump({ index, focus });
+                  } else jumpTo(index, focus);
                 }}
               >
-                {s.title}
+                {title}
               </button>
-            ) : null,
-          )}
-        </nav>
+            ))}
+          </div>
+        </nav>,
+        host,
       )}
       {sections.map((s, i) => {
         if (s.title === null) return <Markdown key={i} text={s.body} />;
@@ -167,13 +206,14 @@ export function SectionedMarkdown({ text, nav }: { text: string; nav?: boolean }
         return (
           <section
             key={i}
-            ref={(el) => {
-              cardRefs.current[i] = el;
-            }}
+            id={hasNavigation ? `${id}-${i}` : undefined}
+            ref={hasNavigation ? (el) => { cardRefs.current[i] = el; } : undefined}
             className="min-w-0 rounded-xl border border-line bg-surface"
           >
             <div className="flex items-center gap-1 pr-2">
               <button
+                ref={hasNavigation ? (el) => { headingRefs.current[i] = el; } : undefined}
+                type="button"
                 className="flex min-w-0 flex-1 items-center gap-2 px-4 py-3 text-left"
                 aria-expanded={open}
                 onClick={() => setOpen(i, !open)}
@@ -185,7 +225,7 @@ export function SectionedMarkdown({ text, nav }: { text: string; nav?: boolean }
                 <Copy size={14} />
               </button>
             </div>
-            <div className="pr-accordion" data-open={open || undefined}>
+            <div className="pr-accordion" data-open={open || undefined} data-jump-open={openingForJump?.index === i || undefined}>
               <div
                 ref={(el) => {
                   if (el) el.inert = !open;

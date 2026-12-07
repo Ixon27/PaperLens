@@ -186,7 +186,7 @@ html[data-desktop='darwin'] .library-workspace { --library-traffic-inset: 82px; 
 
 .library-heading .library-glass-tools:hover:not(:disabled) { background: var(--pr-sunken); }
 
-@media not (prefers-reduced-transparency: reduce) {
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
   html[data-native-glass='true']:has(.library-workspace),
   html[data-native-glass='true'] :is(body, #root, .paper-app):has(.library-workspace),
   html[data-native-glass='true'] :is(.library-workspace, .library-sidebar, .library-heading, .library-heading .library-glass-tools) {

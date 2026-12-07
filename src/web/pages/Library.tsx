@@ -25,6 +25,7 @@ import { SETTINGS_SHORTCUT } from '../labels';
 import { JobBar } from '../components/JobBar';
 import { useToast } from '../components/Toast';
 import { ComparisonDialog } from '../components/ComparisonDialog';
+import { useGlassRegion } from '../state/glass';
 import type { FolderDto, PaperDto, SyncStatusDto } from '../types';
 import { LibraryReader } from './LibraryReader';
 import './Library.css';
@@ -117,6 +118,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   onOpenSettings(): void;
   onToggleSidebar(): void;
 }) {
+  const navigationGlass = useGlassRegion('navigation');
+  const controlsGlass = useGlassRegion('controls');
   const [location, navigate] = useLocation();
   const search = useSearch();
   const params = new URLSearchParams(search);
@@ -545,7 +548,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       >
         <PanelLeft size={18} aria-hidden />
       </button>
-      <aside id="library-folders" className="library-sidebar" hidden={!sidebarOpen}>
+      <aside ref={navigationGlass} id="library-folders" className="library-sidebar" hidden={!sidebarOpen}>
         <div className="library-sidebar-brand app-drag">PaperLens</div>
         <nav className="library-sidebar-nav" aria-label="라이브러리 탐색">
           <div className="library-folder-heading"><h2>라이브러리</h2></div>
@@ -577,6 +580,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           </button>
         )}
         <button
+          ref={controlsGlass}
           type="button"
           className="library-quiet library-glass-tools no-drag"
           disabled={importing !== null || needsFolder || undoing}

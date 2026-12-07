@@ -40,6 +40,7 @@ import { OverviewPanel } from '../panels/OverviewPanel';
 import { QuizPanel } from '../panels/QuizPanel';
 import { TranslationPane } from '../panels/TranslationPane';
 import { PdfPane } from '../pdf/PdfPane';
+import { useGlassRegion } from '../state/glass';
 import { PaperProvider, usePaper } from '../state/paper';
 import { SyncHoverProvider } from '../state/syncHover';
 import { useJob, type JobHandle } from '../state/useJob';
@@ -186,6 +187,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const [pairedSplit, setPairedSplit] = useState(() => storedFraction(SPLIT_TR_KEY, 0.7, 0.5, 0.75));
   const [trSplit, setTrSplit] = useState(() => storedFraction(TR_SPLIT_KEY, 0.5, 0.3, 0.7));
   const notesButton = useRef<HTMLButtonElement>(null);
+  const readingControls = useGlassRegion('controls');
   const analysisButton = useRef<HTMLButtonElement>(null);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLDivElement>(null);
@@ -274,18 +276,19 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
         </div>
         <div className="reader-actions">
           <ComparisonSourceNavigation />
-          <button className="reader-button" aria-pressed={translationVisible} aria-controls={translationOpen ? 'reader-translation' : undefined}
-            disabled={!!translationUnavailable} title={translationUnavailable ?? '원문과 번역을 함께 보기'}
-            onClick={() => { if (!translationVisible) setPdfMode('split'); setShowTranslation(!translationVisible); }}>
-            <Languages size={16} aria-hidden="true" />번역
-          </button>
-          <button ref={analysisButton} className="reader-button reader-mode" aria-expanded={analysisOpen} aria-controls="reader-panels" onClick={() => analysisOpen ? closePanel() : openPanel('analysis')}>
-            <FileSearch size={16} aria-hidden="true" />심층 분석
-          </button>
-          <button ref={notesButton} className="reader-button reader-notes-toggle" aria-label="하이라이트·메모" aria-expanded={notesOpen} aria-controls="reader-notes" onClick={() => notesOpen ? closePanel() : openPanel('highlights')}>
-            <Highlighter size={16} aria-hidden="true" />
-            메모
-          </button>
+          <div ref={readingControls} className="reader-mode-strip" role="group" aria-label="원문 읽기 도구">
+            <button className="reader-button" aria-pressed={translationVisible} aria-controls={translationOpen ? 'reader-translation' : undefined}
+              disabled={!!translationUnavailable} title={translationUnavailable ?? '원문과 번역을 함께 보기'}
+              onClick={() => { if (!translationVisible) setPdfMode('split'); setShowTranslation(!translationVisible); }}>
+              <Languages size={16} aria-hidden="true" />번역
+            </button>
+            <button ref={analysisButton} className="reader-button" aria-expanded={analysisOpen} aria-controls="reader-panels" onClick={() => analysisOpen ? closePanel() : openPanel('analysis')}>
+              <FileSearch size={16} aria-hidden="true" />심층 분석
+            </button>
+            <button ref={notesButton} className="reader-button" aria-label="하이라이트·메모" aria-expanded={notesOpen} aria-controls="reader-notes" onClick={() => notesOpen ? closePanel() : openPanel('highlights')}>
+              <Highlighter size={16} aria-hidden="true" />메모
+            </button>
+          </div>
           <div
             className="reader-tools"
             ref={toolsRef}

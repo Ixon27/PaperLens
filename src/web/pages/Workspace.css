@@ -18,7 +18,16 @@
 
 .reader-back { grid-area: back; justify-self: start; }
 .reader-identity { grid-area: identity; min-width: 0; }
-.reader-actions { grid-area: actions; display: flex; align-items: center; gap: 4px; }
+.reader-actions { grid-area: actions; display: flex; align-items: center; gap: 8px; }
+.reader-mode-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--pr-line);
+  border-radius: 22px;
+  background: var(--pr-sunken);
+}
 
 .reader-identity h1,
 .reader-identity p {
@@ -47,7 +56,14 @@
 
 .reader-button:disabled { opacity: .5; }
 .reader-button:hover:not(:disabled), .reader-button[aria-expanded='true'] { background: var(--pr-hover); color: var(--pr-fg); }
-.reader-notes-toggle[aria-expanded='true'], .reader-mode[aria-expanded='true'], .reader-actions > [aria-pressed='true'] { background: var(--pr-accent-soft); color: var(--pr-accent); }
+.reader-mode-strip > .reader-button { padding-inline: 11px; border-radius: 18px; color: var(--pr-fg); }
+.reader-mode-strip > .reader-button:is([aria-expanded='true'], [aria-pressed='true']) {
+  background: var(--pr-accent-soft);
+  color: var(--pr-accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pr-accent) 32%, transparent);
+  font-weight: 600;
+}
+.reader-mode-strip > .reader-button:focus-visible { outline: 2px solid var(--pr-focus); outline-offset: -2px; }
 .reader-icon-button { min-width: 32px; padding: 0; }
 .reader-tools { position: relative; }
 .reader-tools > button[aria-expanded='true'] .reader-tool-chevron { transform: rotate(180deg); }
@@ -126,6 +142,21 @@
 .reader-panel-header h2 { flex: 1; font-size: 14px; font-weight: 600; text-wrap: balance; }
 .reader-panel-content { position: relative; flex: 1; min-height: 0; }
 .reader-panel-content > div { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; }
+.reader-panel-content > [data-tab='analysis'] { overflow: hidden; }
+
+/* The two AppKit views sit below Chromium. Keep reading surfaces solid;
+   expose the window material only in the surrounding chrome. */
+.reader-source, .reader-translation, .reader-panel-header, .reader-panel-content > :not([data-tab='analysis']) { background: var(--pr-surface); }
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html[data-native-glass='true']:has(.reader-workspace),
+  html[data-native-glass='true'] :is(body, #root, .paper-app):has(.reader-workspace),
+  html[data-native-glass='true'] :is(.reader-workspace, .reader-panels, .reader-mode-strip) { background: transparent; }
+  html[data-native-glass='true'] .reader-mode-strip { border-color: transparent; }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .reader-mode-strip { border-color: var(--pr-fg); }
+  .reader-mode-strip > .reader-button:is([aria-expanded='true'], [aria-pressed='true']) { outline: 2px solid currentColor; outline-offset: -3px; }
+}
 .reader-blocked { margin: 0; padding: 16px; color: var(--pr-fg-muted); text-wrap: pretty; }
 
 .reader-pdf-toolbar {
@@ -169,8 +200,9 @@
 }
 
 @media (max-width: 38rem) {
-  .reader-header { grid-template: 'back actions' 'identity identity' / minmax(0, 1fr) auto; gap: 4px 8px; padding: 4px 8px 8px; }
-  .reader-identity { padding-inline: 8px; }
+  .reader-header { grid-template: 'back identity' 'actions actions' / auto minmax(0, 1fr); gap: 5px 8px; padding: 6px 8px; }
+  .reader-actions { flex-wrap: wrap; justify-content: flex-start; gap: 4px; }
+  .reader-mode-strip > .reader-button { padding-inline: 8px; }
   .reader-stage[data-translation] > .reader-source { grid-template: minmax(0, 3fr) minmax(0, 2fr) / minmax(0, 1fr); }
   .reader-source > .reader-translation { grid-area: 2 / 1; border-top: 1px solid var(--pr-line-strong); }
   .reader-source > .reader-separator { display: none; }

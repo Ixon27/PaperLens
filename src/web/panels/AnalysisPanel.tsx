@@ -9,12 +9,13 @@ import { primaryBtnCls, smallBtnCls, smallGhostBtnCls } from '../components/Dial
 import { isCancelled, JobBar, Spinner } from '../components/JobBar';
 import { Markdown } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
-import { SectionedMarkdown } from '../components/SectionedMarkdown';
+import { SectionedMarkdown, type SectionNavigation } from '../components/SectionedMarkdown';
 import { useToast } from '../components/Toast';
 import { usePaper } from '../state/paper';
 import { useViewer } from '../state/viewer';
 import { useArtifact } from '../state/useArtifact';
 import { useJob } from '../state/useJob';
+import './AnalysisPanel.css';
 
 const TOTAL = ANALYSIS_PARTS.length;
 const isEngine = (v: unknown): v is MadeBy['engine'] => v === 'claude' || v === 'codex';
@@ -56,15 +57,24 @@ interface GenerationProps {
 
 export function AnalysisPanel({ blockedReason }: GenerationProps) {
   const { paper } = usePaper();
+  const { sidebarOpen, tab } = useViewer();
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  const flow = useRef<HTMLDivElement>(null);
   return (
-    <div key={paper.id} className="mx-auto flex w-full max-w-[54rem] min-w-0 flex-col gap-4 p-4">
-      <DeepAnalysisCard blockedReason={blockedReason} />
-      <AddonsCard blockedReason={blockedReason} />
+    <div key={paper.id} className="reader-analysis-panel">
+      <div ref={setHost} className="reader-analysis-outline-host" />
+      <div ref={setScroller} className="reader-analysis-scroll">
+        <div ref={flow} className="mx-auto flex w-full max-w-[54rem] min-w-0 flex-col gap-4 p-4">
+          <DeepAnalysisCard blockedReason={blockedReason} navigation={{ host, scroller, flow, active: sidebarOpen && tab === 'analysis' }} />
+          <AddonsCard blockedReason={blockedReason} />
+        </div>
+      </div>
     </div>
   );
 }
 
-function DeepAnalysisCard({ blockedReason }: GenerationProps) {
+function DeepAnalysisCard({ blockedReason, navigation }: GenerationProps & { navigation: SectionNavigation }) {
   const { paper, blocks, reloadPaper } = usePaper();
   const { scrollToBlock, pdfMode, setPdfMode } = useViewer();
   const toast = useToast();
@@ -250,7 +260,7 @@ function DeepAnalysisCard({ blockedReason }: GenerationProps) {
           )}
         </div>
       )}
-      {content && <SectionedMarkdown key={saved?.updatedAt ?? 'draft'} text={content} nav />}
+      {content && <SectionedMarkdown key={saved?.updatedAt ?? 'draft'} text={content} navigation={navigation} />}
       {saved && draft?.content && (
         <details className="rounded-lg border border-line p-3">
           <summary className="cursor-pointer text-[13px] font-medium text-fg">저장된 새 초안 읽기 · {draft.callsDone}/{TOTAL}</summary>

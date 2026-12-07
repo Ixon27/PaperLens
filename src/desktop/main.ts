@@ -7,10 +7,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultDataDir, resolveStoragePaths } from '../shared/storage';
-import { IPC, LIBRARY_GLASS_PRELOAD_FLAG, parseBridgeRequest } from './protocol';
+import { GLASS_PRELOAD_FLAG, IPC, isGlassPath, parseBridgeRequest } from './protocol';
 import type { BackendMessage, BridgeRequest, BridgeResult, DesktopInfo, SecretName } from './protocol';
-import { attachLibraryGlass, loadLibraryGlass } from './libraryGlass';
-import type { LibraryGlassAddon, LibraryGlassWindow } from './libraryGlass';
+import { attachGlass, loadGlass } from './libraryGlass';
+import type { GlassAddon, GlassWindow } from './libraryGlass';
 
 const isMac = process.platform === 'darwin';
 // The data folder keeps its original `paper-reader` name, so a renamed app opens the same library.
@@ -39,8 +39,8 @@ const token = randomBytes(32).toString('hex');
 const storage = resolveStoragePaths({ userData });
 const info: DesktopInfo = { version: app.getVersion(), dataDir: storage.dbDir, filesDir: storage.files, logDir };
 let window: BrowserWindow | null = null;
-let libraryGlassAddon: LibraryGlassAddon | null = null;
-let libraryGlassWindow: LibraryGlassWindow | null = null;
+let glassAddon: GlassAddon | null = null;
+let glassWindow: GlassWindow | null = null;
 let backend: UtilityProcess | null = null;
 let backendOrigin = '';
 let quitting = false;
@@ -224,22 +224,22 @@ async function showWindow() {
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false,
     },
   };
-  let browser = new BrowserWindow(libraryGlassAddon ? {
+  let browser = new BrowserWindow(glassAddon ? {
     ...options, transparent: true, backgroundColor: '#00000000',
-    webPreferences: { ...options.webPreferences, additionalArguments: [LIBRARY_GLASS_PRELOAD_FLAG] },
+    webPreferences: { ...options.webPreferences, additionalArguments: [GLASS_PRELOAD_FLAG] },
   } : options);
-  const glass = libraryGlassAddon && attachLibraryGlass(browser, libraryGlassAddon);
-  if (libraryGlassAddon && !glass) {
+  const glass = glassAddon && attachGlass(browser, glassAddon);
+  if (glassAddon && !glass) {
     // A transparent compositor is never shown without an opaque native backing.
     browser.destroy();
     browser = new BrowserWindow(options);
   }
   window = browser;
-  libraryGlassWindow = glass;
+  glassWindow = glass;
   browser.once('closed', () => {
     if (window !== browser) return;
     window = null;
-    libraryGlassWindow = null;
+    glassWindow = null;
   });
   browser.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' }; });
   browser.webContents.on('will-navigate', (event, url) => {
@@ -248,9 +248,23 @@ async function showWindow() {
   browser.webContents.on('will-redirect', (event, url) => {
     if (!isAppUrl(url)) event.preventDefault();
   });
-  browser.webContents.on('did-start-navigation', details => {
-    if (details.isMainFrame && (!details.isSameDocument || new URL(details.url).pathname !== '/')) glass?.clear();
-  });
+  if (glass) {
+    let pathname: string | undefined;
+    browser.webContents.on('did-start-navigation', details => {
+      if (details.isMainFrame && !details.isSameDocument && isAppUrl(details.url)) glass.clear();
+    });
+    browser.webContents.on('did-navigate', (_event, url) => {
+      pathname = new URL(url).pathname;
+      glass.invalidate();
+    });
+    browser.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (!isMainFrame) return;
+      const nextPathname = new URL(url).pathname;
+      if (pathname === nextPathname) return;
+      pathname = nextPathname;
+      glass.invalidate();
+    });
+  }
   browser.webContents.on('will-attach-webview', event => event.preventDefault());
   browser.webContents.on('render-process-gone', (_event, details) => {
     if (!browser.isDestroyed()) glass?.clear();
@@ -361,7 +375,7 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.themeSource = readThemeSource();
     if (startupError) throw startupError;
     log(`PaperLens ${app.getVersion()} (${process.arch}) 시작`);
-    libraryGlassAddon = loadLibraryGlass(join(
+    glassAddon = loadGlass(join(
       app.isPackaged ? process.resourcesPath : dirname(fileURLToPath(import.meta.url)),
       'library-glass.node',
     ), log);
@@ -386,18 +400,15 @@ if (!app.requestSingleInstanceLock()) {
       nativeTheme.themeSource = value;
       writeFileSync(themeFile, JSON.stringify({ theme: value }), { mode: 0o600 });
     });
-    ipcMain.handle(IPC.libraryGlassFrames, (event, frames: unknown) => {
+    ipcMain.handle(IPC.glassFrames, (event, pathname: unknown, frames: unknown) => {
       const owner = checkSender(event);
-      if (!libraryGlassWindow) return false;
-      if (new URL(owner.webContents.mainFrame.url).pathname !== '/') {
-        libraryGlassWindow.clear();
-        return false;
-      }
-      return libraryGlassWindow.update(frames);
+      const activePath = new URL(owner.webContents.mainFrame.url).pathname;
+      if (!glassWindow || !isGlassPath(activePath) || pathname !== activePath) return false;
+      return glassWindow.update(frames);
     });
     nativeTheme.on('updated', () => {
       if (!window || window.isDestroyed()) return;
-      if (libraryGlassWindow) libraryGlassWindow.refreshAppearance();
+      if (glassWindow) glassWindow.refreshAppearance();
       else window.setBackgroundColor(themeBackground());
     });
     await startBackend();

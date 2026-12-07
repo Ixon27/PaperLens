@@ -9,7 +9,7 @@ import { OnboardingDialog } from './components/OnboardingDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { isMac, SETTINGS_SHORTCUT } from './labels';
 import { toggleTheme, useResolvedTheme } from './state/theme';
-import { useLibraryGlass } from './state/libraryGlass';
+import { GlassProvider } from './state/glass';
 import { ToastProvider } from './components/Toast';
 import { Library, type LibraryView } from './pages/Library';
 import { Workspace } from './pages/Workspace';
@@ -100,7 +100,6 @@ export function App() {
   const [location] = useLocation();
   const search = useSearch();
   const isLibrary = location === '/';
-  useLibraryGlass(isLibrary);
   const [settingsOpen, setSettingsOpen] = useSettingsDialog();
   const openSettings = useCallback(() => setSettingsOpen(true), [setSettingsOpen]);
   const libraryHref = useRef('/');
@@ -130,7 +129,7 @@ export function App() {
   useEffect(() => {
     void loadSetup();
   }, [loadSetup]);
-  return (
+  const content = (
     <ToastProvider>
       <div className="paper-app flex h-full flex-col">
         <a
@@ -169,4 +168,5 @@ export function App() {
       {setupOpen && <OnboardingDialog onDone={() => setSetupOpen(false)} />}
     </ToastProvider>
   );
+  return <GlassProvider pathname={location}>{content}</GlassProvider>;
 }

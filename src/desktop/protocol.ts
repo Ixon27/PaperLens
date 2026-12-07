@@ -6,7 +6,7 @@ export interface DesktopInfo {
 }
 
 /** Top-left coordinates and a uniform corner radius in renderer CSS pixels. */
-export interface LibraryGlassRect {
+export interface GlassRect {
   x: number;
   y: number;
   width: number;
@@ -14,19 +14,27 @@ export interface LibraryGlassRect {
   radius: number;
 }
 
-export interface LibraryGlassFrames {
-  sidebar: LibraryGlassRect | null;
-  tools: LibraryGlassRect | null;
+export type GlassSlot = 'navigation' | 'controls';
+export type GlassFrames = Record<GlassSlot, GlassRect | null>;
+
+export interface GlassBridge {
+  /** True only when AppKit reports that at least one native shape is installed. */
+  setFrames(pathname: string, frames: GlassFrames | null): Promise<boolean>;
+  onInvalidated(handler: () => void): () => void;
 }
 
-export const LIBRARY_GLASS_PRELOAD_FLAG = '--paper-reader-library-glass';
+export function isGlassPath(pathname: string): boolean {
+  return pathname === '/' || /^\/paper\/[^/]+$/.test(pathname);
+}
+
+export const GLASS_PRELOAD_FLAG = '--paper-reader-native-glass';
 
 export const IPC = {
   chooseDirectory: 'paper-reader:choose-directory',
   getInfo: 'paper-reader:get-info',
   getTheme: 'paper-reader:get-theme',
-  libraryGlassFrames: 'paper-reader:library-glass-frames',
-  libraryGlassInvalidated: 'paper-reader:library-glass-invalidated',
+  glassFrames: 'paper-reader:glass-frames',
+  glassInvalidated: 'paper-reader:glass-invalidated',
   openSettings: 'paper-reader:open-settings',
   reveal: 'paper-reader:reveal',
   setTheme: 'paper-reader:set-theme',
