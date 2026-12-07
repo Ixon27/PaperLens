@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { isFieldId, type FieldId } from '../../shared/fields';
 import { hasComparisonBodyText } from '../../shared/comparison';
+import type { FieldSuggestion } from '../../shared/field-suggestion';
 import { PATHS } from '../config';
 import { db, getArtifact, getPaper, isTranslatable, madeByOf, now, parseAuthors, refreshFts, tx, type BlockRow, type PaperRow } from '../db';
 import { latestJobs, snapshotOf, type JobRow } from '../jobs';
@@ -12,8 +13,8 @@ import { orderSections } from '../tasks/analysis';
 import { attachPdf, ensureCurrentLayout, importFromInput, importUpload, normalizeDoi, paperIdByDoi, retryPaperPdf } from '../tasks/import';
 import { ensureTranslationSentences } from '../tasks/translation-alignment';
 import { deletePaper } from '../tasks/delete-paper';
-import { suggestField, type FieldSuggestion } from '../tasks/suggest-field';
-import type { MadeBy } from '../../shared/models';
+import { suggestField } from '../tasks/suggest-field';
+import type { EngineId, MadeBy } from '../../shared/models';
 import { searchPapers } from '../paper-search';
 import { folderInput, undoImportedMoves } from '../folders';
 import { analysisSaveStatus } from '../analysis-persistence';
@@ -26,7 +27,7 @@ function fieldInput(v: unknown): FieldId | null {
   throw new HttpError(400, '알 수 없는 분야입니다');
 }
 
-const fieldSuggestions = new Map<string, Promise<FieldSuggestion>>();
+const fieldSuggestions = new Map<string, { engine: EngineId; result: Promise<FieldSuggestion> }>();
 
 export function paperStatus(paperId: string, jobs: readonly JobRow[]) {
   const blocks = db.prepare('SELECT is_ref, text, kind FROM blocks WHERE paper_id=?').all(paperId) as Pick<BlockRow, 'is_ref' | 'text' | 'kind'>[];
@@ -77,6 +78,7 @@ function paperDto(p: PaperRow) {
     status: paperStatus(p.id, jobs),
     // Running job first; otherwise the latest import job so its final message (e.g. "no OA PDF") stays visible.
     job: jobDto(running ?? (importJob && !p.pdf_file ? importJob : null)),
+    importJob: jobDto(importJob),
   };
 }
 
@@ -119,7 +121,9 @@ papers.post('/papers/upload', async (c) => {
     try {
       results.push(await importUpload(f.name, Buffer.from(await f.arrayBuffer()), field, folderId));
     } catch (e) {
-      results.push({ name: f.name, error: e instanceof Error ? e.message : String(e) });
+      const retryable = e instanceof HttpError ? e.status >= 500
+        : !(e instanceof Error && ['InvalidPDFException', 'PasswordException', 'FormatError'].includes(e.name));
+      results.push({ name: f.name, error: e instanceof Error ? e.message : String(e), retryable });
     }
   }
   return c.json(results);
@@ -186,15 +190,21 @@ papers.put('/papers/:id/field', async (c) => {
 });
 
 papers.post('/papers/:id/field/suggest', async (c) => {
+  const body = await c.req.json<{ engine?: unknown }>().catch(() => null);
+  const engine = body?.engine;
+  if (engine !== 'claude' && engine !== 'codex') throw new HttpError(400, '분야 추천에 사용할 AI 서비스를 지정하세요');
   const paper = requirePaper(c.req.param('id'));
-  if (isFieldId(paper.field_suggested)) return c.json({ suggested: paper.field_suggested, engine: null, skipped: [] } satisfies FieldSuggestion);
+  if (isFieldId(paper.field_suggested)) {
+    return c.json({ status: 'suggested', suggested: paper.field_suggested, engine: null } satisfies FieldSuggestion);
+  }
   let pending = fieldSuggestions.get(paper.id);
+  if (pending && pending.engine !== engine) throw new HttpError(409, '이미 이 논문의 분야를 추천하는 중입니다. 요청이 끝난 뒤 다시 시도하세요');
   if (!pending) {
-    pending = suggestField(paper).finally(() => fieldSuggestions.delete(paper.id));
+    pending = { engine, result: suggestField(paper, engine).finally(() => fieldSuggestions.delete(paper.id)) };
     fieldSuggestions.set(paper.id, pending);
   }
   try {
-    return c.json(await pending);
+    return c.json(await pending.result);
   } catch (e) {
     throw new HttpError(502, e instanceof Error ? e.message : String(e));
   }

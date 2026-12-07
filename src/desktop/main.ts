@@ -45,6 +45,7 @@ let backend: UtilityProcess | null = null;
 let backendOrigin = '';
 let quitting = false;
 let mayQuit = false;
+let nativeDeparture = false;
 let failureShown = false;
 
 const themeBackground = () => nativeTheme.shouldUseDarkColors ? '#151923' : '#edf2fa';
@@ -79,6 +80,26 @@ async function fail(error: unknown) {
 function isAppUrl(value: string) {
   try { return Boolean(backendOrigin) && new URL(value).origin === backendOrigin; }
   catch { return false; }
+}
+
+async function confirmWindowLeave(owner: BrowserWindow | null) {
+  if (!owner || owner.isDestroyed()) return true;
+  const page = owner.webContents;
+  if (page.isCrashed() || !isAppUrl(page.getURL())) return true;
+  try {
+    if ((owner.isMinimized() || !owner.isVisible() || (isMac && app.isHidden()))
+      && await page.executeJavaScript('window.__paperLensLeave?.hasDirtyNotes() === true')) {
+      if (isMac && app.isHidden()) app.show();
+      if (owner.isMinimized()) owner.restore();
+      owner.show();
+      owner.focus();
+    }
+    return await page.executeJavaScript('window.__paperLensLeave?.confirm() ?? true') === true;
+  } catch (error) {
+    if (owner.isDestroyed() || page.isCrashed()) return true;
+    log(`저장하지 않은 변경 사항 확인 실패: ${String(error)}`);
+    return false;
+  }
 }
 
 /** Keep the loopback service alive for the final page write, but never let a hung renderer block Quit. */
@@ -202,6 +223,19 @@ function settings() {
   }).catch(fail);
 }
 
+async function reloadWindow(ignoreCache: boolean) {
+  const owner = window;
+  if (!owner || owner.isDestroyed() || nativeDeparture) return;
+  nativeDeparture = true;
+  try {
+    if (!(await confirmWindowLeave(owner))) return;
+    await flushReadingPosition(owner);
+    if (owner.isDestroyed()) return;
+    if (ignoreCache) owner.webContents.reloadIgnoringCache();
+    else owner.reload();
+  } finally { nativeDeparture = false; }
+}
+
 function installMenu() {
   // Windows: no menu bar (Alt-drag selects PDF areas and must not pop one up); the page handles Ctrl+,.
   if (!isMac) {
@@ -217,7 +251,13 @@ function installMenu() {
       { type: 'separator' }, { role: 'quit' },
     ] },
     { role: 'editMenu' },
-    { role: 'viewMenu' },
+    { label: '보기', submenu: [
+      { label: '새로고침', accelerator: 'CommandOrControl+R', click: () => void reloadWindow(false) },
+      { label: '캐시를 무시하고 새로고침', accelerator: 'CommandOrControl+Shift+R', click: () => void reloadWindow(true) },
+      { role: 'toggleDevTools' }, { type: 'separator' },
+      { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+      { type: 'separator' }, { role: 'togglefullscreen' },
+    ] },
     { role: 'windowMenu' },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -255,16 +295,16 @@ async function showWindow() {
   }
   window = browser;
   glassWindow = glass;
-  let closing = false;
   let allowClose = false;
   browser.on('close', event => {
     if (mayQuit || allowClose) return;
     event.preventDefault();
-    if (closing || quitting) return;
-    closing = true;
-    void flushReadingPosition(browser).then(() => {
-      closing = false;
-      if (quitting || browser.isDestroyed()) return;
+    if (nativeDeparture || quitting) return;
+    nativeDeparture = true;
+    void confirmWindowLeave(browser).then(async (allowed) => {
+      if (allowed) await flushReadingPosition(browser);
+      nativeDeparture = false;
+      if (!allowed || browser.isDestroyed()) return;
       allowClose = true;
       try { browser.close(); } finally { allowClose = false; }
     });
@@ -275,6 +315,11 @@ async function showWindow() {
     glassWindow = null;
   });
   browser.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' }; });
+  if (!isMac) browser.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.alt || input.meta || !(input.key === 'F5' || (input.control && input.key.toLowerCase() === 'r'))) return;
+    event.preventDefault();
+    void reloadWindow(input.shift);
+  });
   browser.webContents.on('will-navigate', (event, url) => {
     if (!isAppUrl(url)) { event.preventDefault(); openExternal(url); }
   });
@@ -398,9 +443,17 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', event => {
     if (mayQuit) return;
     event.preventDefault();
-    if (quitting) return;
+    if (nativeDeparture || quitting) return;
+    nativeDeparture = true;
     quitting = true;
-    void flushReadingPosition(window).then(stopBackend).finally(() => { mayQuit = true; app.quit(); });
+    void confirmWindowLeave(window).then((allowed) => {
+      if (!allowed) {
+        quitting = false;
+        nativeDeparture = false;
+        return;
+      }
+      return flushReadingPosition(window).then(stopBackend).finally(() => { mayQuit = true; app.quit(); });
+    });
   });
   process.on('uncaughtException', error => { void fail(error); });
   process.on('unhandledRejection', error => { void fail(error); });

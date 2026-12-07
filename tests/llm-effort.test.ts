@@ -9,7 +9,7 @@ vi.mock('../src/server/config', async () => {
   const { join } = await import('node:path');
   return { BIN: { claude: '/fixture/claude', codex: '/fixture/codex' }, PATHS: { tmp: mkdtempSync(join(tmpdir(), 'paperlens-effort-')) } };
 });
-vi.mock('../src/server/settings', () => ({ getSettings: vi.fn(), rememberLastEngine: vi.fn() }));
+vi.mock('../src/server/settings', () => ({ getSettings: vi.fn() }));
 vi.mock('../src/server/provider-connect', () => ({ cancelProviderOperations: vi.fn() }));
 vi.mock('../src/server/llm/models', () => ({ getEngineModels: vi.fn(), shutdownModelCatalog: vi.fn() }));
 vi.mock('../src/server/llm/command', async () => {

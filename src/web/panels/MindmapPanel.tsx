@@ -12,6 +12,7 @@ import {
   useReactFlow,
   type Edge,
   type Node,
+  type OnNodeDrag,
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -22,6 +23,8 @@ import { isCancelled, JobBar } from '../components/JobBar';
 import { PageChip } from '../components/Markdown';
 import { ModelBadge } from '../components/ModelBadge';
 import { useToast } from '../components/Toast';
+import { createDebouncedWrite } from '../state/debouncedWrite';
+import { usePaperEdits } from '../state/paperLeave';
 import { usePaper } from '../state/paper';
 import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
@@ -167,6 +170,12 @@ function MindmapInner() {
   const { paper, reloadPaper } = usePaper();
   const { tab, pdfMode, setPdfMode, jumpToPage, compact } = useViewer();
   const toast = useToast();
+  const edits = usePaperEdits();
+  const [positionsWrite] = useState(() => createDebouncedWrite<Positions>(
+    (positions) => api(`/api/papers/${paper.id}/artifacts/mindmap/positions`, { method: 'PUT', json: { positions }, keepalive: true }),
+    (error) => toast(`마인드맵 배치를 저장하지 못했습니다: ${(error as Error).message}`, { tone: 'error' }),
+  ));
+  useLayoutEffect(() => edits.registerLayout(positionsWrite), [edits, positionsWrite]);
   const { fitView, getNodes } = useReactFlow<MindFlowNode, Edge>();
   const [nodes, setNodes, onNodesChange] = useNodesState<MindFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -175,7 +184,6 @@ function MindmapInner() {
   const [showOptions, setShowOptions] = useState(false);
   const [selection, setSelection] = useState<{ id: string; trigger: HTMLElement } | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const { expanded, setExpanded, container, button } = useGraphFullscreen();
 
   useEffect(() => { setShowOptions(false); }, [paper.id]);
@@ -210,7 +218,6 @@ function MindmapInner() {
   const result = useResultData(read);
   const artifact = result.data;
   useEffect(() => {
-    clearTimeout(saveTimer.current);
     setSelection(null);
     applyLayout(artifact?.content);
   }, [artifact, applyLayout]);
@@ -232,27 +239,13 @@ function MindmapInner() {
     if (tab === 'mindmap' && nodes.length) fitSoon();
   }, [tab, pdfMode]);
 
-
-  useEffect(() => () => {
-    clearTimeout(saveTimer.current);
-  }, []);
-
-  const putPositions = useCallback(
-    (positions: Positions) =>
-      api(`/api/papers/${paper.id}/artifacts/mindmap/positions`, { method: 'PUT', json: { positions } }).catch((e: unknown) =>
-        toast((e as Error).message, { tone: 'error' }),
-      ),
-    [paper.id, toast],
-  );
-
-  const onNodeDragStop = useCallback(() => {
-    clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      const positions: Positions = {};
-      for (const n of getNodes()) positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
-      void putPositions(positions);
-    }, 500);
-  }, [getNodes, putPositions]);
+  const onNodeDragStop = useCallback<OnNodeDrag<MindFlowNode>>((_event, _node, dragged) => {
+    const positions: Positions = {};
+    for (const n of getNodes()) positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+    // The drag event has the final coordinates even before React commits node changes.
+    for (const n of dragged) positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) };
+    positionsWrite.schedule(positions);
+  }, [getNodes, positionsWrite]);
 
   const canGenerate = artifact !== undefined && !result.loading && result.error === null && job.loaded && !job.running && !starting;
   const generationFailed = !!generationError || (job.job?.status === 'error' && !isCancelled(job.job));
@@ -262,6 +255,7 @@ function MindmapInner() {
     setStarting(true);
     setGenerationError(null);
     try {
+      if (positionsWrite.hasWork()) await positionsWrite.flush();
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/mindmap`, { method: 'POST' });
       job.attach(jobId);
     } catch (e) {
@@ -271,11 +265,12 @@ function MindmapInner() {
     }
   };
 
-  const autoArrange = async () => {
+  const autoArrange = () => {
     if (!artifact) return;
-    clearTimeout(saveTimer.current);
-    await putPositions({});
     applyLayout({ ...artifact.content, positions: {} });
+    void positionsWrite.replace({}).catch((error: unknown) =>
+      toast(`마인드맵 배치를 저장하지 못했습니다: ${(error as Error).message}`, { tone: 'error' }),
+    );
   };
 
   const chosen = selection ? nodes.find((node) => node.id === selection.id)?.data : undefined;
@@ -358,6 +353,7 @@ function MindmapInner() {
                     if (trigger) setSelection({ id: node.id, trigger });
                   }}
                   nodesConnectable={false}
+                  nodesDraggable={!job.running && !starting}
                   fitView
                   fitViewOptions={{ padding: 0.15 }}
                   minZoom={0.1}

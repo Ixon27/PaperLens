@@ -213,7 +213,7 @@ describe('folder import contract', () => {
     const results = await uploaded.json();
     expect(results).toEqual([
       expect.objectContaining({ paperId: 'a', folderId: to.id, move: { title: 'Existing paper', from: { id: from.id, name: from.name }, to: { id: to.id, name: to.name }, undoToken: expect.any(String) } }),
-      { name: 'invalid.pdf', error: expect.stringContaining('PDF') },
+      { name: 'invalid.pdf', error: expect.stringContaining('PDF'), retryable: false },
       expect.objectContaining({ paperId: 'b', folderId: to.id }),
     ]);
     const tokens = [results[0].move.undoToken, results[2].move.undoToken];
@@ -272,6 +272,19 @@ describe('folder import contract', () => {
     await upload('');
     expect(getPaper('a')?.folder_id).toBeNull();
     expect((await upload('missing')).status).toBe(404);
+  });
+
+  it('requires another file for an unreadable PDF but permits retry after transient errors', async () => {
+    vi.mocked(extractBlocks).mockRejectedValueOnce(Object.assign(new Error('Invalid PDF structure'), { name: 'InvalidPDFException' }))
+      .mockRejectedValueOnce(new Error('Temporary read failure'));
+    const form = new FormData();
+    form.append('file', new File(['%PDF broken'], 'broken.pdf'));
+    form.append('file', new File(['%PDF temporary'], 'temporary.pdf'));
+    const response = await app.request('/api/papers/upload', { method: 'POST', body: form });
+    expect(await response.json()).toEqual([
+      { name: 'broken.pdf', error: 'Invalid PDF structure', retryable: false },
+      { name: 'temporary.pdf', error: 'Temporary read failure', retryable: true },
+    ]);
   });
 
   it('does not restore stale assignments when PDF enrichment finishes after moving or deleting a folder', async () => {

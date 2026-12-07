@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Link, Route, Switch, useLocation, useSearch } from 'wouter';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Link, Route, Router, Switch, useLocation, useSearch } from 'wouter';
 import { Moon, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { api } from './api';
 import type { Settings, UpdateStatus } from './types';
@@ -14,6 +14,8 @@ import { GlassProvider } from './state/glass';
 import { ToastProvider } from './components/Toast';
 import { Library, type LibraryView } from './pages/Library';
 import { Workspace } from './pages/Workspace';
+import { createPaperHistory, type PaperHistory } from './state/paperHistory';
+import { PaperLeaveProvider, usePaperLeave } from './state/paperLeave';
 
 function ThemeToggle() {
   const dark = useResolvedTheme() === 'dark';
@@ -110,7 +112,42 @@ function UpdateNotice() {
   );
 }
 
+const HistoryContext = createContext<PaperHistory | null>(null);
+
+function useGuardedLocation(): [string, PaperHistory['navigate']] {
+  const history = useContext(HistoryContext)!;
+  return [useSyncExternalStore(history.subscribe, history.pathname), history.navigate];
+}
+
+function useGuardedSearch() {
+  const history = useContext(HistoryContext)!;
+  return useSyncExternalStore(history.subscribe, history.search);
+}
+
+function PaperRouter({ children }: { children: ReactNode }) {
+  const guard = usePaperLeave();
+  const [history] = useState(() => createPaperHistory(window, guard));
+  useLayoutEffect(() => {
+    history.start();
+    const onPop = (event: PopStateEvent) => { if (history.pop()) event.stopImmediatePropagation(); };
+    const onHash = (event: HashChangeEvent) => { if (history.hash()) event.stopImmediatePropagation(); };
+    window.addEventListener('popstate', onPop, true);
+    window.addEventListener('hashchange', onHash, true);
+    return () => {
+      window.removeEventListener('popstate', onPop, true);
+      window.removeEventListener('hashchange', onHash, true);
+    };
+  }, [history]);
+  return <HistoryContext.Provider value={history}>
+    <Router hook={useGuardedLocation} searchHook={useGuardedSearch}>{children}</Router>
+  </HistoryContext.Provider>;
+}
+
 export function App() {
+  return <ToastProvider><PaperLeaveProvider><PaperRouter><AppContent /></PaperRouter></PaperLeaveProvider></ToastProvider>;
+}
+
+function AppContent() {
   const [location] = useLocation();
   const search = useSearch();
   const isLibrary = location === '/';
@@ -144,7 +181,7 @@ export function App() {
     void loadSetup();
   }, [loadSetup]);
   const content = (
-    <ToastProvider>
+    <>
       <div className="paper-app flex h-full flex-col">
         <a
           href="#paper-main"
@@ -180,7 +217,7 @@ export function App() {
       </div>
       {settingsOpen && <SettingsDialog providerFocus={providerFocus} onClose={closeSettings} />}
       {setupOpen && <OnboardingDialog onDone={() => setSetupOpen(false)} />}
-    </ToastProvider>
+    </>
   );
   return <GlassProvider pathname={location}>{content}</GlassProvider>;
 }

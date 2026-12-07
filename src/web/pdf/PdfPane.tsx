@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { PdfHighlighter, type Highlight, type PdfHighlighterUtils, type PdfScaleValue } from 'react-pdf-highlighter-extended';
-import { ChevronLeft, ChevronRight, Minus, Plus, Scan } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Minus, Plus, Scan } from 'lucide-react';
 import type { PDFViewer } from 'pdfjs-dist/types/web/pdf_viewer';
 import { PAREN_CITATION_FIELDS, resolveField } from '../../shared/fields';
 import { usePaper } from '../state/paper';
@@ -172,7 +172,8 @@ function SyncHoverBridge({ paneRef, enabled }: { paneRef: RefObject<HTMLDivEleme
 
 export function PdfPane() {
   const { paper, highlights, updateHighlight } = usePaper();
-  const pdf = usePdfDocument(paper.id);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const pdf = usePdfDocument(paper.id, loadAttempt);
   const viewer = useViewer();
   const { utilsRef, currentPage, numPages, setCurrentPage, setNumPages, jumpToPage, showTranslation } = viewer;
   const paneRef = useRef<HTMLDivElement>(null);
@@ -390,14 +391,21 @@ export function PdfPane() {
           </button>
           <button className="reader-button reader-icon-button" onClick={() => zoom(0.1)} title="확대" aria-label="확대"><Plus size={15} aria-hidden="true" /></button>
         </div>
-        <button className="reader-button" onClick={() => setAreaMode((mode) => !mode)} aria-pressed={areaMode} title={`영역 선택 (${ALT_KEY} + 드래그)`}>
-          <Scan size={15} aria-hidden="true" />영역 선택
+        <button className="reader-button reader-area-button" onClick={() => setAreaMode((mode) => !mode)} aria-label="영역 선택" aria-pressed={areaMode} title={`영역 선택 (${ALT_KEY} + 드래그)`}>
+          {areaMode ? <Check size={15} aria-hidden="true" /> : <Scan size={15} aria-hidden="true" />}
+          {areaMode ? '영역 선택 중' : '영역 선택'}
         </button>
       </div>
-      <div ref={paneRef} className="pdf-pane relative min-h-0 flex-1" onClickCapture={onPaneClick}>
+      <div ref={paneRef} tabIndex={-1} className="pdf-pane relative min-h-0 flex-1" onClickCapture={onPaneClick}>
         <SyncHoverBridge paneRef={paneRef} enabled={showTranslation} />
         {pdf instanceof Error
-          ? <div role="alert" className="p-6 text-[13px] text-danger">PDF를 열지 못했습니다: {pdf.message}</div>
+          ? <div className="space-y-2 p-6 text-[13px]">
+              <p role="alert" className="text-danger">PDF를 열지 못했습니다: {pdf.message}</p>
+              <button className="reader-button border border-line-strong" onClick={() => {
+                paneRef.current?.focus({ preventScroll: true });
+                setLoadAttempt((attempt) => attempt + 1);
+              }}>PDF 다시 열기</button>
+            </div>
           : pdf ? (
             <PdfHighlighter
               pdfDocument={pdf}

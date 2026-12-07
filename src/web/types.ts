@@ -2,6 +2,7 @@ import type { ExplainAnchor } from '../shared/explain';
 import type { MadeBy, ModelSpec } from '../shared/models';
 import type { FieldId } from '../shared/fields';
 import type { AnalysisSaveStatus } from '../shared/analysis';
+import type { PaperSearchMatch } from '../shared/paper-search';
 
 export interface Author {
   family: string;
@@ -61,16 +62,10 @@ export interface PaperDto {
   starred: boolean;
   readStatus: 'unread' | 'reading' | 'read';
   folderId: string | null;
-  searchMatch?: {
-    source: 'title' | 'authors' | 'body' | 'highlight' | 'note';
-    snippet: string;
-    highlightId: string | null;
-    page: number | null;
-    blockIdx?: number;
-    quote?: string;
-  };
+  searchMatch?: PaperSearchMatch;
   status: PaperStatus;
   job: JobDto | null;
+  importJob: JobDto | null;
   abstract?: string | null;
 }
 

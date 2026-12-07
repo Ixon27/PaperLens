@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { QUIZ_BATCH_SIZE, type QuizBatch, type QuizResponse, type QuizSource } from '../../shared/quiz';
 import { api } from '../api';
 import { AiUsageNotice } from '../components/AiUsageNotice';
@@ -19,6 +19,7 @@ export function QuizPanel() {
   const [starting, setStarting] = useState(false);
   const [batchId, setBatchId] = useState<string | null>(null);
   const [showOptions, setShowOptions] = useState(false);
+  const batchWarning = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const failure = useRef<HTMLParagraphElement>(null);
   const failedReadFocus = useRef<number | null>(null);
@@ -98,13 +99,14 @@ export function QuizPanel() {
       <h2 ref={heading} tabIndex={-1} className="text-[14px] font-semibold text-fg">논문 이해도 퀴즈</h2>
       <div className="flex flex-wrap items-center gap-2">
         {batches.length > 0 && <label className="flex items-center gap-2 text-[12px] text-fg-muted">문항 묶음
-          <select aria-label="퀴즈 묶음" className={`${inputCls} !w-auto`} value={selected?.id ?? ''} onChange={(e) => setBatchId(e.target.value)}>
+          <select aria-label="퀴즈 묶음" aria-describedby={batches.length > 1 ? batchWarning : undefined} className={`${inputCls} !w-auto`} value={selected?.id ?? ''} onChange={(e) => setBatchId(e.target.value)}>
             {batches.map((b, i) => <option key={b.id} value={b.id}>{i + 1}차 · 10문항 · {b.createdAt.slice(0, 10)}</option>)}
           </select>
         </label>}
         {selected && <button className={smallBtnCls} aria-expanded={showOptions} aria-controls="quiz-generation" onClick={() => setShowOptions((open) => !open)}>문항 추가 옵션</button>}
         {batches.length > 0 && <span className="text-[12px] text-fg-muted">누적 {batches.length * QUIZ_BATCH_SIZE}문항</span>}
       </div>
+      {batches.length > 1 && <p id={batchWarning} className="text-[12px] text-fg-muted">문항 묶음을 바꾸면 현재 선택한 답이 초기화됩니다.</p>}
       <div id="quiz-generation" hidden={!!selected && !showOptions} className="space-y-2">
         {data && (!selected || showOptions) && <>
           <p className="text-[12.5px] text-fg-muted">10문항 · 4지선다 · 정답 1개 · 시간 제한 없음. 새 묶음을 추가해도 이전 문항은 보관됩니다.</p>

@@ -11,6 +11,8 @@ export function useGraphFullscreen() {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     button.current?.focus();
     const onKey = (event: KeyboardEvent) => {
+      const modal = event.target instanceof Element ? event.target.closest('dialog:modal') : null;
+      if (modal && !modal.contains(container.current)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();

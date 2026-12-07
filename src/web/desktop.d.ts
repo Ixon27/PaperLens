@@ -4,6 +4,8 @@ export type { DesktopInfo } from '../desktop/protocol';
 
 declare global {
   interface Window {
+    /** Await the reader's leave decision before a native close, quit or reload. */
+    __paperLensLeave?: { hasDirtyNotes(): boolean; confirm(): Promise<boolean> };
     paperReaderDesktop?: {
       platform: NodeJS.Platform;
       chooseDirectory(): Promise<string | null>;

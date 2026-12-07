@@ -6,7 +6,7 @@ import { api } from '../api';
 import { useToast } from '../components/Toast';
 import { usePaper } from '../state/paper';
 import type { BlockDto, ExplanationDto, ThreadDto } from '../types';
-import { anchorId, anchorOf, type ExplainAnchor } from '../../shared/explain';
+import { anchorId, anchorOf, captionLabel, type ExplainAnchor } from '../../shared/explain';
 import { CARD_MIN, ExplainCard, ExplainConsent, type CardSize } from './ExplainCard';
 
 interface PageView {
@@ -64,7 +64,11 @@ interface Spot {
   pageWidth: number;
 }
 
-const MARKER_LABEL: Record<ExplainAnchor['type'], string> = { section: '이 섹션 설명', figure: '이 그림 설명', table: '이 표 설명' };
+export function explanationMarkerLabel(anchor: ExplainAnchor, action: string) {
+  const text = anchor.key.replace(/\s+/g, ' ').trim();
+  const identity = anchor.type === 'section' ? `섹션 ${text}` : captionLabel(text)?.label ?? text;
+  return `${identity} · ${anchor.page}쪽 · ${action}`;
+}
 
 /**
  * Explain markers beside section headings and figure/table captions, and their cards. Rendered into
@@ -329,7 +333,7 @@ function PaperExplainLayer({ paperId, blocks, viewer, host }: { paperId: string;
         if (!spot) return null;
         const e = explanations.get(m.id);
         const spinning = creating.has(m.id) || (e !== undefined && busy.has(e.id));
-        const label = listState === 'error' ? '설명 다시 불러오기' : e?.answered ? '설명 열기' : MARKER_LABEL[m.anchor.type];
+        const label = explanationMarkerLabel(m.anchor, listState === 'error' ? '설명 다시 불러오기' : e?.answered ? '저장된 설명 열기' : '설명');
         return (
           <button
             key={m.id}

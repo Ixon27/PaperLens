@@ -4,11 +4,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { anchorId, anchorOf } from '../src/shared/explain';
 import type { FigureSpec } from '../src/shared/figure-spec';
 import type { PresentationAnalysis, PresentationResponse } from '../src/shared/presentation';
-import type { QuizResponse } from '../src/shared/quiz';
+import type { QuizQuestion, QuizResponse } from '../src/shared/quiz';
 import { FiguresPanel } from '../src/web/panels/FiguresPanel';
 import { HighlightsPanel } from '../src/web/panels/HighlightsPanel';
+import { OverviewPanel } from '../src/web/panels/OverviewPanel';
 import { PresentationPanel } from '../src/web/panels/PresentationPanel';
 import { QuizPanel } from '../src/web/panels/QuizPanel';
+import { createPaperEdits } from '../src/web/state/paperEdits';
+import { PaperEditsContext } from '../src/web/state/paperLeave';
 import type { BlockDto, HighlightDto, JobDto } from '../src/web/types';
 
 const fixtures = vi.hoisted(() => ({
@@ -17,17 +20,24 @@ const fixtures = vi.hoisted(() => ({
   job: null as JobDto | null,
   blocks: [] as Partial<BlockDto>[],
   highlights: [] as HighlightDto[],
+  summary: null as { content: string; by: { engine: 'codex'; model: string } } | null,
 }));
 vi.mock('../src/web/state/paper', () => ({
   usePaper: () => ({ paper: { id: 'atlas', hasPdf: true }, blocks: fixtures.blocks, highlights: fixtures.highlights }),
 }));
 vi.mock('../src/web/state/viewer', () => ({
-  useViewer: () => ({ compact: true, tab: 'figures', panelVisible: true, numPages: 3, jumpToPage: () => {} }),
+  useViewer: () => ({
+    compact: true, tab: 'figures', panelVisible: true, numPages: 3, jumpToPage: () => {},
+    discussion: { destination: null, entries: [] },
+  }),
 }));
 vi.mock('../src/web/state/useJob', () => ({
   useJob: () => ({ loaded: true, running: false, job: fixtures.job, loadError: null }),
 }));
-vi.mock('../src/web/state/models', () => ({ useModelCatalog: () => ({ catalog: null }) }));
+vi.mock('../src/web/state/models', () => ({ useModelCatalog: () => ({ catalog: null }), refreshCatalog: vi.fn() }));
+vi.mock('../src/web/state/useArtifact', () => ({
+  useArtifact: () => ({ artifact: fixtures.summary, error: null, load: vi.fn() }),
+}));
 vi.mock('../src/web/state/backgroundNotices', () => ({ useBackgroundResultView: () => {} }));
 vi.mock('../src/web/panels/useResultData', () => ({
   useResultData: () => ({ data: fixtures.data, error: fixtures.error, loading: false }),
@@ -54,9 +64,18 @@ beforeEach(() => {
   fixtures.job = null;
   fixtures.blocks = [{ idx: 0, kind: 'body', isRef: false, page: 1, text: 'A calibrated optical resonator produces a stable optical signal.' }];
   fixtures.highlights = [];
+  fixtures.summary = null;
 });
 
 describe('saved reader panels', () => {
+  it('keeps the detailed summary closed when the saved result only has a short summary and an empty heading', () => {
+    fixtures.summary = { content: '#### 3줄 요약\n\nCalibration used a reference trace.\n\n#### Methods\n\n', by };
+    const html = renderToStaticMarkup(createElement(OverviewPanel));
+    expect(html).toContain('Calibration used a reference trace.');
+    expect(html).toContain('저장된 자세한 요약이 없습니다.');
+    expect(html).toMatch(/<button id="overview-summary"[^>]+aria-expanded="false"[^>]+disabled/);
+  });
+
   it('reads a saved widget before earlier unsaved captions and leaves generator controls closed', () => {
     const savedCaption = caption(2, 'Figure 2. Reference trace');
     fixtures.blocks = [caption(1, 'Figure 1. Calibration hardware'), savedCaption];
@@ -110,10 +129,27 @@ describe('saved reader panels', () => {
     } satisfies QuizResponse;
     const html = renderToStaticMarkup(createElement(QuizPanel));
     expect(html).toContain('Which trace was sampled (1)?');
-    expect(html).toContain('퀴즈 생성 실패: The new batch could not be completed.');
+    expect(html).toMatch(/role="alert"[^>]*>퀴즈 생성 실패: The new batch could not be completed\./);
+    expect(html).not.toContain('현재 선택한 답이 초기화됩니다');
     expect(html).toContain('문항 추가 옵션');
     expect(html).not.toContain('AI 실행 안내');
     expect(html).not.toContain('추가 10문항 만들기');
+  });
+
+  it('describes the answer reset beside a quiz batch selector that can switch batches', () => {
+    const batches = ['first', 'second'].map((id) => ({
+      id, createdAt: date, by, questions: Array.from({ length: 10 }, (_, index): QuizQuestion => ({
+        id: `${id}-${index}`, question: `Identify the ${id} signal.`, choices: ['Red', 'Green', 'Blue', 'None'], correctIndex: 0,
+        explanation: 'Red is the reference.', source,
+      })),
+    }));
+    fixtures.data = { quiz: { version: 2, batches } } satisfies QuizResponse;
+    const html = renderToStaticMarkup(createElement(QuizPanel));
+    const description = html.match(/<select[^>]+aria-label="퀴즈 묶음"[^>]+aria-describedby="([^"]+)"/)?.[1];
+    expect(description).toBeTruthy();
+    expect(html).toContain('value="first"');
+    expect(html).toContain('value="second" selected=""');
+    expect(html).toMatch(new RegExp(`<p id="${description}"[^>]*>문항 묶음을 바꾸면 현재 선택한 답이 초기화됩니다`));
   });
 
   it('shows a long quote and its saved memo under the correct page without putting each item in edit mode', () => {
@@ -123,7 +159,7 @@ describe('saved reader panels', () => {
     });
     const longQuote = 'The recorded signal contains an isolated reference peak. '.repeat(5) + 'End of full quote.';
     fixtures.highlights = [highlight(3, 'On the final page.', 'Final memo'), highlight(1, longQuote, 'Saved memo for the first page')];
-    const html = renderToStaticMarkup(createElement(HighlightsPanel));
+    const html = renderToStaticMarkup(createElement(PaperEditsContext.Provider, { value: createPaperEdits() }, createElement(HighlightsPanel)));
     expect(html).toMatch(/>1쪽<[\s\S]*인용문 전체 보기[\s\S]*End of full quote\.[\s\S]*Saved memo for the first page[\s\S]*>3쪽<[\s\S]*Final memo/);
     expect(html).toContain('PDF 원문 보기');
     expect(html).not.toContain('<textarea');

@@ -59,6 +59,8 @@ it('displays legacy auto abbreviations intact and reuses their saved lookup', as
       { id: autoId, term: 'Wastewater-based epidemiology (WBE)' },
       { id: lookupId, term: 'User term (draft' },
     ]);
+    const lookup = await termsRoute.request(`/papers/${paperId}/terms/lookup?${new URLSearchParams({ term: 'Wastewater-based epidemiology (WBE)' })}`);
+    expect((await lookup.json() as { id: string }).id).toBe(autoId);
     const existing = await termsRoute.request(`/papers/${paperId}/terms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

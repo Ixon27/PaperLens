@@ -39,6 +39,7 @@ export function SelectionTip() {
   const memoRef = useRef<HTMLTextAreaElement>(null);
   const scanHint = useId();
   const sendsToAi = useId();
+  const sendsTranslation = useId();
   const [saving, setSaving] = useState(false);
   const viewer = getViewer();
   const isArea = selection?.type === 'area';
@@ -113,6 +114,8 @@ export function SelectionTip() {
   const scanBlocked = isArea && noText;
   const text = selection.content.text ?? '';
   const page = selection.position.boundingRect.pageNumber;
+  const term = text.trim();
+  const canLookup = !isArea && term.length > 0 && term.length <= TERM_MAX;
 
   const ghost = () => {
     if (!ghostRef.current) ghostRef.current = selection.makeGhostHighlight();
@@ -221,7 +224,7 @@ export function SelectionTip() {
       ref={boxRef}
       className="pr-selection-tip pr-tip rounded-xl border border-line bg-raised p-1 shadow-pop"
       role={mode === 'menu' ? 'group' : 'dialog'}
-      aria-label={mode === 'menu' ? 'PDF 선택 작업' : mode === 'translate' ? '선택 구절 번역' : mode === 'ask' ? '선택 부분 질문' : mode === 'memo' ? '선택 부분 메모' : '용어 설명'}
+      aria-label={mode === 'menu' ? 'PDF 선택 작업' : mode === 'translate' ? '선택 구절 번역' : mode === 'ask' ? '선택 부분 질문' : mode === 'memo' ? '선택 부분 메모' : '저장된 용어 찾기'}
       tabIndex={-1}
       onPointerUp={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
@@ -232,26 +235,27 @@ export function SelectionTip() {
     >
       {mode === 'menu' && (
         <>
-          <div className="pr-selection-actions" role="group" aria-label="표시·메모">
-            <p>표시·메모 <span>· AI 없이 저장</span></p>
+          <div className="pr-selection-actions" role="group" aria-label="AI 없이 읽기">
+            <p>표시·메모{canLookup && '·용어'} <span>· AI 없이 {canLookup ? '저장·찾기' : '저장'}</span></p>
             <div className="pr-selection-actions__buttons">
               {colorDots((c) => void saveHighlight(c))}
               <button className={btn} onClick={() => edit('memo')}>메모</button>
+              {canLookup && <button className={btn} onClick={() => edit('term')}>저장된 용어 찾기</button>}
             </div>
           </div>
           <div className="pr-selection-actions" role="group" aria-label="AI로 읽기">
             <p>AI로 읽기</p>
             <div className="pr-selection-actions__buttons">
-              {!isArea && <button className={btn} onClick={() => void translate()}>선택 구절 번역</button>}
+              {!isArea && <button className={btn} onClick={() => void translate()} aria-describedby={sendsTranslation}>선택 구절 번역</button>}
               <button className={btn} onClick={explain} disabled={scanBlocked} aria-describedby={scanBlocked ? scanHint : sendsToAi}>
                 {isArea ? 'AI로 영역 설명' : 'AI로 설명'}
               </button>
-              {!isArea && text.trim().length <= TERM_MAX && <button className={btn} onClick={() => edit('term')}>용어</button>}
               {!isArea && <button className={btn} onClick={() => edit('ask')}>질문</button>}
             </div>
             {scanBlocked
               ? <p id={scanHint}>텍스트 레이어가 없는 스캔본에서는 영역 설명을 사용할 수 없습니다. 하이라이트와 메모는 저장할 수 있습니다.</p>
-              : <p id={sendsToAi}>설명을 누르면 선택한 {isArea ? '영역' : '구절'}을 바로 AI로 보냅니다.</p>}
+              : <p id={sendsToAi}>설명에는 선택한 {isArea ? '영역 이미지와' : '구절과'} PDF에서 추출한 논문 텍스트, 설정의 ‘나에 대해’와 이전 대화(있는 경우)를 AI로 보냅니다.</p>}
+            {!isArea && <p id={sendsTranslation}>번역에는 선택 구절, 논문 제목과 초록(없으면 첫 페이지 원문), 찾을 수 있는 주변 문단을 AI로 보냅니다.</p>}
           </div>
         </>
       )}
@@ -278,7 +282,7 @@ export function SelectionTip() {
 
       {mode === 'term' && (
         <div className="pr-selection-body pr-reading-term w-[340px]">
-          <TermCard paperId={paper.id} term={text.trim()} page={page} />
+          <TermCard paperId={paper.id} term={term} page={page} />
           <div className="flex justify-end px-2 pb-1"><button className={btn} onClick={close}>닫기</button></div>
         </div>
       )}
@@ -296,9 +300,12 @@ export function SelectionTip() {
               if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
             }}
           />
+          <p id={sendsToAi} className="mt-1 px-1 text-[12px] leading-snug text-fg-muted">
+            질문과 선택 구절, PDF에서 추출한 논문 텍스트, 설정의 ‘나에 대해’와 이전 대화(있는 경우)를 AI로 보냅니다.
+          </p>
           <div className="mt-1 flex flex-wrap justify-end gap-1">
             <button type="button" className={btn} onClick={close}>취소</button>
-            <button type="submit" className={btn} disabled={!question.trim()}>질문 보내기</button>
+            <button type="submit" className={btn} disabled={!question.trim()} aria-describedby={sendsToAi}>질문 보내기</button>
           </div>
         </form>
       )}

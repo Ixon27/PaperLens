@@ -1,0 +1,17 @@
+.pr-translation-status {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px clamp(5px, 3%, 16px);
+  white-space: nowrap;
+}
+
+.pr-translation-status > :first-child { margin-inline-end: auto; }
+
+.pr-translation-original {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

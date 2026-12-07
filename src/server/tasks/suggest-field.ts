@@ -1,59 +1,43 @@
-import { FIELDS, FIELD_LABELS, FIELD_SCOPES, isFieldId, type FieldId } from '../../shared/fields';
+import { FIELDS, FIELD_LABELS, FIELD_SCOPES, isFieldId } from '../../shared/fields';
+import type { FieldSuggestion } from '../../shared/field-suggestion';
 import { db, type PaperRow } from '../db';
 import { parseJsonLoose } from '../json';
-import { classifyEngineFailure, describeUnavailable, engineOrder, type EngineUnavailable } from '../llm/fallback';
+import { classifyEngineFailure } from '../llm/engine-failure';
 import { enginesAvailable, runLlm } from '../llm/index';
 import { abstractOrPageOne } from '../pdf/context';
 import { fill, loadPrompt } from '../prompts';
-import { getLastEngine, getSettings, type Engine } from '../settings';
+import { getSettings, type Engine } from '../settings';
 
-export interface FieldSuggestion {
-  suggested: FieldId | null;
-  /** The engine that answered; null when the suggestion was already stored. */
-  engine: Engine | null;
-  /** Engines passed over before `engine` answered. */
-  skipped: { engine: Engine; reason: EngineUnavailable }[];
-}
+/** Run only the engine named by this request; an alternate is an offer, never a retry. */
+export async function suggestField(paper: PaperRow, engine: Engine): Promise<FieldSuggestion> {
+  const installed = enginesAvailable();
+  const other = engine === 'claude' ? 'codex' : 'claude';
+  const alternate = installed[other] ? other : null;
+  if (!installed[engine]) return { status: 'unavailable', reason: 'missing', alternate };
 
-/**
- * Ask the last engine that answered (else the selected one) and, only when it is out of usage,
- * signed out or not installed, the other engine. Other failures are reported, not retried.
- */
-export async function suggestField(paper: PaperRow): Promise<FieldSuggestion> {
+  const { quickModel: model, quickEffort: effort } = getSettings()[engine];
   const fields = FIELDS.map((f) => `- ${f}: ${FIELD_LABELS[f]} — ${FIELD_SCOPES[f]}`).join('\n');
   const prompt = fill(loadPrompt('field').PROMPT, { title: paper.title, abstract: abstractOrPageOne(paper), fields });
-  const settings = getSettings();
-  const installed = enginesAvailable();
-  const skipped: FieldSuggestion['skipped'] = [];
-  for (const engine of engineOrder(getLastEngine(), settings.engine)) {
-    if (!installed[engine]) {
-      skipped.push({ engine, reason: 'missing' });
-      continue;
-    }
-    const profile = settings[engine];
-    let text: string;
-    try {
-      ({ text } = await runLlm({
-        system: '너는 연구 논문의 학문 분야를 분류한다. JSON 하나로만 답한다.',
-        prompt,
-        profile: 'quick',
-        model: { engine, model: profile.quickModel, effort: profile.quickEffort },
-      }));
-    } catch (e) {
-      const reason = classifyEngineFailure(e instanceof Error ? e.message : String(e));
-      if (!reason) throw e;
-      skipped.push({ engine, reason });
-      continue;
-    }
-    let parsed: { field?: unknown } | null;
-    try {
-      parsed = parseJsonLoose<{ field?: unknown } | null>(text);
-    } catch {
-      return { suggested: null, engine, skipped };
-    }
-    if (!isFieldId(parsed?.field)) return { suggested: null, engine, skipped };
-    db.prepare('UPDATE papers SET field_suggested=? WHERE id=?').run(parsed.field, paper.id);
-    return { suggested: parsed.field, engine, skipped };
+  let text: string;
+  try {
+    ({ text } = await runLlm({
+      system: '너는 연구 논문의 학문 분야를 분류한다. JSON 하나로만 답한다.',
+      prompt,
+      profile: 'quick',
+      model: { engine, model, effort },
+    }));
+  } catch (e) {
+    const reason = classifyEngineFailure(e instanceof Error ? e.message : String(e));
+    if (!reason) throw e;
+    return { status: 'unavailable', reason, alternate };
   }
-  throw new Error(`지금 쓸 수 있는 AI가 없습니다 (${describeUnavailable(skipped)})`);
+  let parsed: { field?: unknown } | null;
+  try {
+    parsed = parseJsonLoose<{ field?: unknown } | null>(text);
+  } catch {
+    return { status: 'unrecognized' };
+  }
+  if (!isFieldId(parsed?.field)) return { status: 'unrecognized' };
+  db.prepare('UPDATE papers SET field_suggested=? WHERE id=?').run(parsed.field, paper.id);
+  return { status: 'suggested', suggested: parsed.field, engine };
 }

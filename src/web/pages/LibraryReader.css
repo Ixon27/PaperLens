@@ -126,6 +126,13 @@
   justify-self: center;
   padding: 12px;
   color: var(--pr-fg-muted);
+  max-width: 100%;
+  max-height: 100%;
+  overflow: auto;
+  overflow-wrap: anywhere;
   text-align: center;
   font-size: 13px;
 }
+.library-reader__message small { display: block; margin-block-start: 6px; font-size: inherit; }
+.library-reader__message-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-block: 10px; }
+.library-reader__error { color: var(--pr-danger); font-size: 13px; overflow-wrap: anywhere; }

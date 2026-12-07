@@ -3,7 +3,7 @@ import { TextLayer, type PDFDocumentProxy, type PDFPageProxy, type RenderTask } 
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'wouter';
-import { ApiError } from '../api';
+import { api, ApiError } from '../api';
 import { usePdfDocument } from '../pdf/usePdfDocument';
 import type { PaperDto } from '../types';
 import { flushReadingPage, readingPage, rememberReadingPage } from '../state/readingPosition';
@@ -115,15 +115,34 @@ function LibraryPdfPage({ pdf, pageNumber }: { pdf: PDFDocumentProxy; pageNumber
   );
 }
 
-function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
+function LibraryReaderDocument({ paper, onChanged }: { paper: PaperDto; onChanged(): Promise<void> }) {
   const paperId = encodeURIComponent(paper.id);
   const document = usePdfDocument(paper.hasPdf ? paper.id : null);
   const [requestedPage, setRequestedPage] = useState(() => readingPage(paper));
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState('');
+
+  const retry = async () => {
+    setRetrying(true);
+    setRetryError('');
+    try {
+      await api(`/api/papers/${paperId}/pdf/fetch`, { method: 'POST' });
+      await onChanged();
+    } catch (error) {
+      setRetryError((error as Error).message);
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   useEffect(() => () => flushReadingPage(paper.id), [paper.id]);
 
   const pdf = document instanceof Error ? null : document;
-  const missing = document instanceof ApiError && document.status === 404;
+  const job = paper.importJob;
+  const pending = retrying || job?.status === 'queued' || job?.status === 'running';
+  const failed = job?.status === 'error';
+  const importReason = failed ? job.error || job.message : job?.message;
+  const readUrl = `/paper/${paperId}?view=read`;
   const total = pdf?.numPages ?? 0;
   const pageNumber = Math.min(requestedPage, total || paper.pageCount || requestedPage);
   const turn = (direction: -1 | 1) => {
@@ -168,9 +187,11 @@ function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
             </div>
           )}
           <div className="library-reader__commands">
-            <Link href={`${workspace}?view=read${anchor}`} className="library-reader__link">
-              <BookOpen size={16} aria-hidden="true" />{paper.hasPdf ? '원문 읽기' : 'PDF 추가'}
-            </Link>
+            {paper.hasPdf && (
+              <Link href={`${readUrl}${anchor}`} className="library-reader__link">
+                <BookOpen size={16} aria-hidden="true" />원문 읽기
+              </Link>
+            )}
             {canAnalyze && (
               <Link href={`${workspace}?view=analysis${anchor}`} className="library-reader__link library-reader__link--primary">
                 <FileSearch size={16} aria-hidden="true" />{analysisLabel}
@@ -178,22 +199,49 @@ function LibraryReaderDocument({ paper }: { paper: PaperDto }) {
             )}
           </div>
         </div>
-        {!canAnalyze && paper.hasPdf && (
-          <p className="library-reader__caption" role="status">{paper.job?.kind === 'import' && (paper.job.status === 'running' || paper.job.status === 'queued') ? 'PDF의 텍스트를 준비하는 중입니다.' : '원문은 읽을 수 있습니다. 새 분석에는 텍스트가 있는 PDF가 필요합니다.'}</p>
-        )}
+        {paper.hasPdf && (pending ? (
+          <p className="library-reader__caption" role="status">{job?.status === 'queued' ? 'PDF 가져오기 대기 중' : 'PDF의 텍스트를 준비하는 중입니다.'}</p>
+        ) : failed ? (
+          <p className="library-reader__error" role="alert">PDF 처리 실패{importReason && `: ${importReason}`}</p>
+        ) : !canAnalyze && pdf ? (
+          <p className="library-reader__caption">새 분석에는 텍스트가 있는 PDF가 필요합니다.</p>
+        ) : null)}
       </header>
       <div className="library-reader__well" role="group" aria-label="PDF 내용" tabIndex={pdf ? 0 : undefined} aria-keyshortcuts={pdf ? 'ArrowLeft ArrowRight' : undefined}>
-        {pdf ? <LibraryPdfPage key={pageNumber} pdf={pdf} pageNumber={pageNumber} /> : (
-          <p className="library-reader__message" role="status">
-            {!paper.hasPdf || missing ? '첨부된 PDF가 없습니다.' : document instanceof Error ? 'PDF를 열지 못했습니다.' : 'PDF 불러오는 중…'}
+        {pdf ? <LibraryPdfPage key={pageNumber} pdf={pdf} pageNumber={pageNumber} /> : !paper.hasPdf ? (
+          <div className="library-reader__message">
+            {pending ? (
+              <p role="status">
+                {job?.status === 'queued' ? 'PDF 가져오기 대기 중' : 'PDF 가져오는 중…'}
+                {job?.status === 'running' && job.message && <small>{job.message}</small>}
+              </p>
+            ) : (
+              <>
+                <p role={failed ? 'alert' : 'status'}>
+                  {failed ? 'PDF를 가져오지 못했습니다.' : job?.message ? 'PDF 없이 논문 정보만 저장되었습니다.' : '첨부된 PDF가 없습니다.'}
+                  {importReason && <small>{importReason}</small>}
+                </p>
+                <div className="library-reader__message-actions">
+                  {(failed || job?.message || retryError) && (
+                    <button type="button" className="library-reader__link" onClick={() => void retry()}>PDF 가져오기 다시 시도</button>
+                  )}
+                  <Link href={readUrl} className="library-reader__link library-reader__link--primary">PDF 직접 첨부</Link>
+                </div>
+                {retryError && <p className="library-reader__error" role="alert">{retryError}</p>}
+              </>
+            )}
+          </div>
+        ) : document instanceof Error ? (
+          <p className="library-reader__message" role="alert">
+            {document instanceof ApiError && document.status === 404 ? '첨부된 PDF 파일을 찾지 못했습니다.' : 'PDF를 열지 못했습니다.'}
           </p>
-        )}
+        ) : <p className="library-reader__message" role="status">PDF 불러오는 중…</p>}
       </div>
     </section>
   );
 }
 
-export function LibraryReader({ paper }: { paper: PaperDto }) {
+export function LibraryReader(props: { paper: PaperDto; onChanged(): Promise<void> }) {
   // Replacing the document unmounts its canvas and text together, before any new PDF can draw.
-  return <LibraryReaderDocument key={`${paper.id}:${paper.hasPdf}`} paper={paper} />;
+  return <LibraryReaderDocument key={`${props.paper.id}:${props.paper.hasPdf}`} {...props} />;
 }

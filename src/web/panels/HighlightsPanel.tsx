@@ -2,6 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from '
 import { primaryBtnCls, smallBtnCls, smallDangerBtnCls } from '../components/Dialog';
 import { toAppHighlight } from '../pdf/PdfPane';
 import { usePaper } from '../state/paper';
+import { changedNote, type NoteDraft } from '../state/paperEdits';
+import { usePaperEdits } from '../state/paperLeave';
 import { useViewer } from '../state/viewer';
 import { HIGHLIGHT_COLORS, HIGHLIGHT_NAMES, type HighlightColor, type HighlightDto } from '../types';
 
@@ -46,14 +48,14 @@ export function HighlightsPanel() {
   );
 }
 
-type NoteDraft = { note?: string; color?: HighlightColor };
-
 function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto; label: string; editing: boolean; onEdit(): void; onClose(): void }) {
   const { paper, updateHighlight, deleteHighlight } = usePaper();
   const { viewHighlight, numPages } = useViewer();
+  const edits = usePaperEdits();
   const [draft, setDraft] = useState<NoteDraft | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const operation = useRef<Promise<void> | null>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const editorRegion = useRef<HTMLDivElement>(null);
   const editButton = useRef<HTMLButtonElement>(null);
@@ -66,45 +68,56 @@ function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto
     restoreFocus.current = false;
   }, [editing]);
 
-  const note = draft?.note?.trim() || null;
-  const color = draft?.color;
-  const changeNote = draft?.note !== undefined && note !== (h.note ?? null);
-  const changeColor = color !== undefined && color !== h.color;
-  const dirty = changeNote || changeColor;
+  const patch = changedNote(h, draft);
+  const dirty = patch !== null;
   const canJump = paper.hasPdf && h.position.boundingRect.pageNumber <= numPages;
 
   function closeEditor() {
     restoreFocus.current = activeEditor.current && !!editorRegion.current?.contains(document.activeElement);
     setDraft(null);
+    edits.clearNote(h.id);
     setError(null);
     onClose();
   }
 
-  async function save() {
-    if (!draft || !dirty || pending) return;
+  function save() {
+    if (operation.current) return operation.current;
+    if (!patch) return Promise.resolve();
     setPending(true);
     setError(null);
-    try {
-      await updateHighlight(h.id, { ...(changeNote ? { note } : {}), ...(changeColor ? { color } : {}) });
-      closeEditor();
-    } catch (e) {
+    return (operation.current = updateHighlight(h.id, patch).then(closeEditor, (e: unknown) => {
       setError(`메모를 저장하지 못했습니다: ${(e as Error).message}`);
-    } finally {
+      throw e;
+    }).finally(() => {
+      operation.current = null;
       setPending(false);
-    }
+    }));
   }
 
-  async function remove() {
-    if (pending || !confirm('이 하이라이트와 메모를 삭제할까요?')) return;
+  useLayoutEffect(() => {
+    if (!dirty) return;
+    return edits.registerNote(h.id, {
+      save,
+      async discard() {
+        // A manual save already sent to the server cannot be undone by this decision.
+        await operation.current?.catch(() => {});
+        closeEditor();
+      },
+    });
+  });
+
+  function remove() {
+    if (operation.current || !confirm('이 하이라이트와 메모를 삭제할까요?')) return;
     setPending(true);
     setError(null);
-    try {
-      await deleteHighlight(h.id);
-      onClose();
-    } catch (e) {
+    operation.current = deleteHighlight(h.id).then(closeEditor, (e: unknown) => {
       setError(`하이라이트를 삭제하지 못했습니다: ${(e as Error).message}`);
+      throw e;
+    }).finally(() => {
+      operation.current = null;
       setPending(false);
-    }
+    });
+    void operation.current.catch(() => {});
   }
 
   return (
@@ -135,9 +148,9 @@ function HighlightItem({ h, label, editing, onEdit, onClose }: { h: HighlightDto
           ))}
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={`${primaryBtnCls} aria-disabled:opacity-50`} aria-disabled={!dirty || pending} onClick={() => void save()}>{pending ? '저장 작업 중…' : '변경 사항 저장'}</button>
+          <button type="button" className={`${primaryBtnCls} aria-disabled:opacity-50`} aria-disabled={!dirty || pending} onClick={() => void save().catch(() => {})}>{pending ? '저장 작업 중…' : '변경 사항 저장'}</button>
           <button type="button" className={`${smallBtnCls} aria-disabled:opacity-50`} aria-disabled={pending} onClick={() => { if (!pending) closeEditor(); }}>{dirty ? '변경 취소' : '편집 닫기'}</button>
-          <button type="button" className={`${smallDangerBtnCls} ml-auto aria-disabled:opacity-50`} aria-disabled={pending} onClick={() => void remove()}>하이라이트 삭제</button>
+          <button type="button" className={`${smallDangerBtnCls} ml-auto aria-disabled:opacity-50`} aria-disabled={pending} onClick={remove}>하이라이트 삭제</button>
         </div>
       </div>}
       {error && <p role="alert" className="break-words text-[13px] text-danger">{error}</p>}

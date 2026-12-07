@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api';
-import { btnCls, chipCls, primaryBtnCls, smallPrimaryBtnCls } from '../components/Dialog';
+import { btnCls, chipCls, Dialog, primaryBtnCls, smallPrimaryBtnCls } from '../components/Dialog';
 import { AiUsageNotice } from '../components/AiUsageNotice';
 import { isCancelled, JobBar } from '../components/JobBar';
 import { ModelBadge, formatMadeBy } from '../components/ModelBadge';
@@ -14,6 +14,7 @@ import { useJob } from '../state/useJob';
 import { useViewer } from '../state/viewer';
 import type { BlockDto, KoSentence } from '../types';
 import type { MadeBy } from '../../shared/models';
+import './translation.css';
 
 const WHEEL_QUIET_MS = 800;
 
@@ -52,12 +53,12 @@ const TranslatedBlock = memo(function TranslatedBlock({
   let content;
   if (!b.ko) {
     content = (
-      <p className={`px-5 py-1.5 text-[13px] text-fg-dim ${clickable}`} onClick={paragraphClick}>
-        {b.text.slice(0, 120)}
-        {b.text.length > 120 && '…'}
-      </p>
+      <details className="mx-5 py-1">
+        <summary className={`${ACTION_CLS} w-fit max-w-full cursor-pointer`}>미번역 · 원문 보기</summary>
+        <p className="pr-translation-original px-1.5 py-1 text-[13px] leading-relaxed text-fg">{b.text}</p>
+      </details>
     );
-  } else if (b.koSentences) {
+  } else if (b.koSentences?.length) {
     content = (
       <p className={`${KIND_CLS[b.kind]} ${clickable}`} onClick={paragraphClick} onMouseLeave={() => onHover(null)}>
         {b.koSentences.map((s, i) => (
@@ -126,11 +127,11 @@ const TranslatedBlock = memo(function TranslatedBlock({
 const TERM_MAX = 80;
 
 /**
- * Selecting up to 80 characters in the translation offers 용어 설명; the explanation is saved to the
- * vocabulary. Dismissed by a press elsewhere, Esc or scrolling the pane.
+ * Selecting up to 80 characters offers a local dictionary lookup.
+ * Dismissed by a press elsewhere, Esc or scrolling the pane.
  */
 function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLDivElement | null>; paperId: string; pageOf(idx: number): number | null }) {
-  const [pick, setPick] = useState<{ text: string; x: number; top: number; bottom: number; page: number | null; open: boolean } | null>(null);
+  const [pick, setPick] = useState<{ text: string; x: number; top: number; bottom: number; page: number | null; block: number; open: boolean } | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const pageOfRef = useRef(pageOf);
   pageOfRef.current = pageOf;
@@ -150,8 +151,9 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
       const start = range.startContainer;
       const blockEl = (start instanceof Element ? start : start.parentElement)?.closest('[data-block]');
       if (!blockEl) return;
-      const page = pageOfRef.current(Number(blockEl.getAttribute('data-block')));
-      setPick({ text, x: (rect.left + rect.right) / 2, top: rect.top, bottom: rect.bottom, page, open: false });
+      const block = Number(blockEl.getAttribute('data-block'));
+      const page = pageOfRef.current(block);
+      setPick({ text, x: (rect.left + rect.right) / 2, top: rect.top, bottom: rect.bottom, page, block, open: false });
     };
     pane.addEventListener('mouseup', onMouseUp);
     return () => pane.removeEventListener('mouseup', onMouseUp);
@@ -217,7 +219,7 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
     <div
       ref={popRef}
       role={pick.open ? 'dialog' : undefined}
-      aria-label={pick.open ? '용어 설명' : undefined}
+      aria-label={pick.open ? '저장된 용어 찾기' : undefined}
       tabIndex={pick.open ? -1 : undefined}
       className={`fixed z-[80] overflow-auto overscroll-contain ${pick.open ? 'w-[340px]' : 'w-max'}`}
       onKeyDown={(event) => {
@@ -228,12 +230,12 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
     >
       {pick.open ? (
         <div className="pr-reading-term pr-tip rounded-xl border border-line bg-raised shadow-pop">
-          <TermCard paperId={paperId} term={pick.text} page={pick.page} />
+          <TermCard paperId={paperId} term={pick.text} page={pick.page} block={pick.block} />
           <div className="flex justify-end px-2 pb-1"><button type="button" className={ACTION_CLS} onClick={close}>닫기</button></div>
         </div>
       ) : (
         <button className={`${smallPrimaryBtnCls} pr-tip shadow-pop`} onClick={() => setPick((p) => p && { ...p, open: true })}>
-          용어 설명
+          저장된 용어 찾기
         </button>
       )}
     </div>,
@@ -242,7 +244,7 @@ function TermPicker({ scrollRef, paperId, pageOf }: { scrollRef: RefObject<HTMLD
 }
 
 /** A direct keyboard path to the same lookup as the mouse selection shortcut. */
-function TermLookup({ paperId, page }: { paperId: string; page: number }) {
+function TermLookup({ paperId, page, visible }: { paperId: string; page: number; visible: boolean }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
   const [lookup, setLookup] = useState<{ term: string; page: number } | null>(null);
@@ -257,13 +259,18 @@ function TermLookup({ paperId, page }: { paperId: string; page: number }) {
   useLayoutEffect(() => {
     if (open) input.current?.focus({ preventScroll: true });
   }, [open]);
+  // Keep the draft, but never use the prior PDF page's lookup after navigating.
+  useLayoutEffect(() => {
+    setLookup(null);
+    if (!visible) setOpen(false);
+  }, [paperId, page, visible]);
 
   return (
     <>
-      <button ref={trigger} type="button" className={btnCls} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>용어 설명</button>
-      {open && (
+      <button ref={trigger} type="button" className={btnCls} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>저장된 용어 찾기</button>
+      {visible && open && (
         <div
-          className="mt-1 max-h-[45vh] min-w-0 basis-full overflow-auto overscroll-contain rounded-xl border border-line bg-raised p-2"
+          className="max-h-[45vh] min-w-0 basis-full overflow-auto overscroll-contain rounded-xl border border-line bg-raised p-2"
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return;
             event.stopPropagation();
@@ -278,11 +285,14 @@ function TermLookup({ paperId, page }: { paperId: string; page: number }) {
             <input
               ref={input}
               className="pr-input min-w-0 flex-1 basis-32"
-              aria-label="설명할 용어"
-              placeholder="설명할 용어"
+              aria-label="찾을 용어"
+              placeholder="찾을 용어"
               maxLength={TERM_MAX}
               value={text}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                setText(event.target.value);
+                setLookup(null);
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
               }}
@@ -290,7 +300,7 @@ function TermLookup({ paperId, page }: { paperId: string; page: number }) {
             <button type="submit" className={smallPrimaryBtnCls} disabled={!text.trim()}>찾기</button>
             <button type="button" className={ACTION_CLS} onClick={close}>닫기</button>
           </form>
-          {lookup && <div className="pr-reading-term mt-1"><TermCard paperId={paperId} term={lookup.term} page={lookup.page} /></div>}
+          {lookup?.page === page && <div className="pr-reading-term mt-1"><TermCard paperId={paperId} term={lookup.term} page={lookup.page} /></div>}
         </div>
       )}
     </>
@@ -303,8 +313,12 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   const { hover, setHover, clearHover } = useSyncHover();
   const toast = useToast();
   const [sync, setSync] = useState(true);
+  const [intent, setIntent] = useState<{ label: string; force: boolean } | null>(null);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
   const lastWheelRef = useRef(0);
   const syncedPage = useRef<number | undefined>(undefined);
 
@@ -370,6 +384,7 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   }, []);
 
   // Reopening the pane on the same PDF page must not discard the reader's place in the translation.
+  const firstPage = pages[0]?.[0];
   const activePage = visible && sync ? pages.findLast(([page]) => page <= currentPage)?.[0] : undefined;
   useEffect(() => {
     if (!sync) syncedPage.current = undefined;
@@ -378,9 +393,17 @@ export function TranslationPane({ visible }: { visible: boolean }) {
     const section = pane?.querySelector(`[data-page="${activePage}"]`);
     if (!pane || !section) return;
     syncedPage.current = activePage;
-    if (Date.now() - lastWheelRef.current < WHEEL_QUIET_MS) return;
+    if (Date.now() - lastWheelRef.current < WHEEL_QUIET_MS || (activePage === firstPage && pane.scrollTop === 0)) return;
     pane.scrollTop += section.getBoundingClientRect().top - pane.getBoundingClientRect().top - (headerRef.current?.offsetHeight ?? 0);
-  }, [activePage, sync]);
+  }, [activePage, firstPage, sync]);
+
+  useLayoutEffect(() => {
+    if (!visible || job.running) setIntent(null);
+  }, [visible, job.running]);
+
+  useLayoutEffect(() => {
+    if (visible && starting) headerRef.current?.focus({ preventScroll: true });
+  }, [visible, starting]);
 
   useLayoutEffect(() => {
     if (!visible || resultFocus?.tool !== 'translation') return;
@@ -411,14 +434,25 @@ export function TranslationPane({ visible }: { visible: boolean }) {
     revealSource(b, s.start, s.end);
   }, [revealSource]);
 
-  const start = async (force: boolean) => {
-    if (force && !confirm('PDF 문단과 그림 설명을 다시 추출하고 기존 번역을 모두 교체합니다. 하이라이트와 메모는 유지됩니다. 선택한 모델로 여러 번 AI 요청하며 사용량이 발생할 수 있습니다. 다시 번역할까요?')) return;
+  const start = async () => {
+    if (!intent || startingRef.current || job.running) return;
+    const { force } = intent;
+    startingRef.current = true;
+    setStarting(true);
+    setIntent(null);
     try {
       const { jobId } = await api<{ jobId: string }>(`/api/papers/${paper.id}/translation`, { method: 'POST', json: { force } });
-      if (force) setBlocks((list) => list && list.map((b) => ({ ...b, ko: null, koSentences: null, by: null })));
+      // A forced re-extraction can change block indices and PDF coordinates.
+      if (force) {
+        syncedPage.current = undefined;
+        setBlocks(null);
+      }
       job.attach(jobId);
     } catch (e) {
       toast((e as Error).message, { tone: 'error' });
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
   };
 
@@ -433,66 +467,96 @@ export function TranslationPane({ visible }: { visible: boolean }) {
   const litOf = (b: BlockDto): Lit => (hover?.block === b.idx ? hover.sentence : null);
   const pageCount = numPages || paper.pageCount;
   const pageOf = (idx: number) => blocks.find((b) => b.idx === idx)?.page ?? null;
+  const translateLabel = done === 0 ? '번역 시작' : done < total ? '이어서 번역' : '다시 번역';
 
   return (
     <div ref={scrollRef} className="h-full overflow-y-auto pb-10" tabIndex={-1}>
       {visible && <TermPicker scrollRef={scrollRef} paperId={paper.id} pageOf={pageOf} />}
-      <div ref={headerRef} tabIndex={-1} role="group" aria-label="번역 상태" className="sticky top-0 z-10 border-b border-line bg-surface px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {!job.running &&
-            (done === 0 ? (
-              <button className={`${primaryBtnCls} shrink-0`} onClick={() => void start(false)}>
-                번역 시작
-              </button>
-            ) : done < total ? (
-              <button className={`${primaryBtnCls} shrink-0`} onClick={() => void start(false)}>
-                이어서 번역
-              </button>
-            ) : (
-              <button className={`${btnCls} shrink-0`} onClick={() => void start(true)}>
-                다시 번역
-              </button>
-            ))}
-          <span className="min-w-0 truncate font-mono text-[12px] whitespace-nowrap tabular-nums text-fg-muted" title={`${done}/${total} 문단`}>
-            {done}/{total} 문단
-          </span>
-          <span className="flex min-w-0 items-center gap-2 truncate">
-            {unaligned > 0 && (
-              <span className="truncate text-[11px] text-fg-dim" title="문장 구분이나 PDF 좌표를 연결할 수 없는 번역은 문단 전체를 강조하지 않습니다.">
-                문장 연결 없음 {unaligned}개
-              </span>
-            )}
-            {mixed ? (
-              <span className="truncate text-[11px] text-fg-dim" title={[...models.map(formatMadeBy), ...(hasUnknown ? ['기록 없음'] : [])].join('\n')}>
-                {models.length > 1 ? '여러 모델' : '일부 모델 기록 없음'}
-              </span>
-            ) : models.length === 1 ? <ModelBadge by={models[0]} /> : null}
-          </span>
+      <div ref={headerRef} tabIndex={-1} role="group" aria-label="번역 상태" className="pr-translation-status border-b border-line bg-surface">
+        <span className="min-w-0 truncate font-mono text-[12px] tabular-nums text-fg-muted" title={`${done}/${total} 문단 번역됨`}>
+          {done}/{total} 문단
+        </span>
+        <button
+          type="button"
+          className={`${chipCls(sync)} shrink-0`}
+          aria-pressed={sync}
+          title="번역 열이 PDF의 현재 쪽을 따라갑니다"
+          onClick={() => setSync((v) => !v)}
+        >
+          스크롤 연동
+        </button>
+        <button
+          type="button"
+          className={ACTION_CLS}
+          aria-label="번역 작업으로 이동"
+          onClick={() => {
+            scrollRef.current!.scrollTop = 0;
+            toolsRef.current?.focus({ preventScroll: true });
+          }}
+        >
+          작업
+        </button>
+      </div>
+
+      <div ref={toolsRef} tabIndex={-1} className="flex flex-wrap items-center gap-2 px-4 py-2" role="group" aria-label="번역 작업">
+        {!job.running && (
           <button
-            className={`${chipCls(sync)} ml-auto shrink-0`}
-            aria-pressed={sync}
-            title="번역 열이 PDF의 현재 쪽을 따라갑니다"
-            onClick={() => setSync((v) => !v)}
+            type="button"
+            aria-haspopup="dialog"
+            className={done < total ? primaryBtnCls : btnCls}
+            disabled={starting}
+            onClick={() => setIntent({ label: translateLabel, force: done === total })}
           >
-            스크롤 연동
+            {starting ? '번역 준비 중…' : translateLabel}
           </button>
-          <TermLookup paperId={paper.id} page={currentPage} />
-        </div>
-        {!job.running && <AiUsageNotice profile="quick" detail="번역 분량과 응답 형식에 따라 여러 번 요청합니다. 다시 번역은 기존 번역을 교체합니다." />}
-        {unaligned > 0 && !job.running && (
-          <div className="mt-2 text-[12px] text-warning">
-            이전 문단 배치와 일치하지 않는 번역은 원문 연결 없이 보존됩니다. 두 열이 섞였거나 그림 설명이 누락된 경우 다시 번역하면 PDF를 새로 추출합니다.
-            {done < total && <button className={`${btnCls} ml-2`} onClick={() => void start(true)}>배치 복구 후 다시 번역</button>}
-          </div>
+        )}
+        <TermLookup paperId={paper.id} page={currentPage} visible={visible} />
+        {mixed ? (
+          <span className="min-w-0 truncate text-[11px] text-fg-dim" title={[...models.map(formatMadeBy), ...(hasUnknown ? ['기록 없음'] : [])].join('\n')}>
+            {models.length > 1 ? '여러 모델' : '일부 모델 기록 없음'}
+          </span>
+        ) : models.length === 1 ? <ModelBadge by={models[0]} /> : null}
+        {unaligned > 0 && (
+          <details className="min-w-0 basis-full text-[12px] text-fg-muted">
+            <summary className="w-fit cursor-pointer">문장 연결 없음 {unaligned}개</summary>
+            <p className="my-1">문장이나 PDF 좌표를 연결하지 못한 번역도 보존됩니다. 두 열이 섞였거나 그림 설명이 누락된 경우 다시 번역하면 PDF를 새로 추출합니다.</p>
+            {done < total && !job.running && (
+              <button type="button" aria-haspopup="dialog" className={btnCls} disabled={starting} onClick={() => setIntent({ label: '배치 복구 후 다시 번역', force: true })}>
+                배치 복구 후 다시 번역
+              </button>
+            )}
+          </details>
         )}
         {job.running || (job.job?.status === 'error' && !isCancelled(job.job)) ? (
-          <div className="mt-2">
+          <div className="min-w-0 basis-full">
             <JobBar job={job.job} onCancel={() => void job.cancel()} />
           </div>
         ) : (
-          job.job?.status === 'done' && job.job.message && <div className="mt-1.5 text-[12px] text-warning">{job.job.message}</div>
+          job.job?.status === 'done' && job.job.message && <p className="basis-full text-[12px] text-warning">{job.job.message}</p>
         )}
       </div>
+      {visible && intent && !job.running && (
+        <Dialog
+          title={intent.label}
+          onClose={() => setIntent(null)}
+          footer={(close) => (
+            <>
+              <button type="button" className={btnCls} data-dialog-autofocus onClick={close}>취소</button>
+              <button type="button" className={primaryBtnCls} onClick={() => void start()}>AI로 {intent.label}</button>
+            </>
+          )}
+        >
+          <AiUsageNotice
+            profile="quick"
+            detail="번역할 논문 원문과 논문 제목, 초록(없으면 첫 페이지 원문)을 AI로 보냅니다. 분량에 따라 여러 번 요청합니다."
+          />
+          {intent.force && (
+            <p className="mt-3 text-[13px] leading-relaxed text-warning">
+              PDF 문단과 그림 설명을 다시 추출하고 기존 번역을 모두 교체합니다. 하이라이트와 메모는 유지됩니다.
+            </p>
+          )}
+        </Dialog>
+      )}
 
       {pages.map(([page, list]) => (
         <section key={page} data-page={page} className="scroll-mt-16">

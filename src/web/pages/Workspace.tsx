@@ -43,6 +43,8 @@ import { PdfPane } from '../pdf/PdfPane';
 import { acknowledgeBackgroundNotice, useBackgroundNotices, useBackgroundResultView, type BackgroundResultNotice, type ReaderResultTool } from '../state/backgroundNotices';
 import { useGlassRegion } from '../state/glass';
 import { PaperProvider, usePaper } from '../state/paper';
+import { createPaperEdits } from '../state/paperEdits';
+import { PaperEditsContext, usePaperLeave } from '../state/paperLeave';
 import { SyncHoverProvider } from '../state/syncHover';
 import { useJob, type JobHandle } from '../state/useJob';
 import { useViewer, ViewerProvider, type TabId } from '../state/viewer';
@@ -174,6 +176,9 @@ function Separator({ value, min, max, label, controls, onChange, storageKey }: {
 export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?: string }) {
   const [paper, setPaper] = useState<PaperDto | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [edits] = useState(createPaperEdits);
+  const leave = usePaperLeave();
+  useLayoutEffect(() => leave.register(edits), [leave, edits]);
   // Share the opening request if effects are replayed before the initial response.
   const readerEntry = useRef<Promise<PaperDto> | true | null>(null);
 
@@ -211,13 +216,15 @@ export function Workspace({ id, libraryHref = '/' }: { id: string; libraryHref?:
     );
   }
   return (
-    <ViewerProvider>
-      <PaperProvider paper={paper} reloadPaper={reloadPaper}>
-        <SyncHoverProvider>
-          <WorkspaceInner libraryHref={libraryHref} reloadError={error} />
-        </SyncHoverProvider>
-      </PaperProvider>
-    </ViewerProvider>
+    <PaperEditsContext.Provider value={edits}>
+      <ViewerProvider>
+        <PaperProvider paper={paper} reloadPaper={reloadPaper}>
+          <SyncHoverProvider>
+            <WorkspaceInner libraryHref={libraryHref} reloadError={error} />
+          </SyncHoverProvider>
+        </PaperProvider>
+      </ViewerProvider>
+    </PaperEditsContext.Provider>
   );
 }
 

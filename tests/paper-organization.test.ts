@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import type { PaperSearchMatch, SearchExcerpt } from '../src/shared/paper-search';
 
 vi.mock('../src/server/config', () => ({
   PATHS: { db: ':memory:', pdfs: '/unused/pdfs', images: '/unused/images', tmp: '/unused/tmp', prompts: '/unused/prompts' },
@@ -25,9 +26,10 @@ const patch = (body: unknown) => jsonRequest('/papers/a', 'PATCH', body);
 const search = async (query: string) => {
   const response = await app.request(`/api/papers?q=${encodeURIComponent(query)}`);
   expect(response.status).toBe(200);
-  return response.json() as Promise<{ id: string; searchMatch: { source: string; snippet: string; highlightId: string | null; page: number | null; blockIdx?: number; quote?: string } }[]>;
+  return response.json() as Promise<{ id: string; searchMatch: PaperSearchMatch }[]>;
 };
 const position = { boundingRect: { pageNumber: 3, x1: 1, y1: 1, x2: 20, y2: 10, width: 100, height: 100 }, rects: [] };
+const matchedWords = (excerpt: SearchExcerpt) => excerpt.ranges.map(({ start, end }) => excerpt.snippet.slice(start, end));
 
 beforeEach(() => {
   db.exec('DELETE FROM papers; DELETE FROM papers_fts');
@@ -130,24 +132,67 @@ describe('library paper and annotation search', () => {
     expect(rows[0]).toMatchObject({ id: 'a', searchMatch: { source, highlightId: null, page: null } });
     expect(rows[0].searchMatch.snippet.toLowerCase()).toContain(query.toLowerCase());
     expect(rows[0].searchMatch.snippet).not.toMatch(/[\u0001\u0002]/);
+    expect(matchedWords(rows[0].searchMatch)).toEqual([query]);
   });
 
   it.each([['resonat', 'resonator'], ['measurements resonator', 'resonator measurements']])('maps %s to the real PDF block and literal quote', async (query, quote) => {
     const rows = await search(query);
-    expect(rows).toEqual([expect.objectContaining({ id: 'a', searchMatch: {
+    expect(rows).toMatchObject([{ id: 'a', searchMatch: {
       source: 'body', snippet: 'Calibrated resonator measurements', highlightId: null, page: 1, blockIdx: 0, quote,
-    } })]);
+    } }]);
+    expect(matchedWords(rows[0].searchMatch)).toEqual(query === 'resonat' ? ['resonator'] : ['resonator', 'measurements']);
   });
 
   it('does not invent locations for cross-page or no-longer-present FTS matches', async () => {
-    db.prepare("INSERT INTO blocks(paper_id,idx,page,text,lines,page_w,page_h) VALUES('a',12,3,'Additional temperature observations','[]',100,100)").run();
+    db.prepare("INSERT INTO blocks(paper_id,idx,page,text,lines,page_w,page_h) VALUES('a',12,3,?,'[]',100,100)")
+      .run(`Additional ${'context '.repeat(800)}temperature observations`);
     refreshFts('a');
     expect((await search('temperature'))[0].searchMatch).toMatchObject({ page: 3, blockIdx: 12, quote: 'temperature' });
     const crossPage = (await search('resonator temperature'))[0].searchMatch;
-    expect(crossPage).toMatchObject({ source: 'body', page: null });
+    expect(crossPage).toMatchObject({ source: 'body', page: null, location: 'unverified' });
+    expect(matchedWords(crossPage)).toEqual(['resonator', 'temperature']);
     expect(crossPage).not.toHaveProperty('quote');
+    expect(crossPage).not.toHaveProperty('blockIdx');
     db.prepare('DELETE FROM blocks WHERE paper_id=? AND idx=?').run('a', 12);
     expect((await search('temperature'))[0].searchMatch).toMatchObject({ source: 'body', page: null });
+  });
+
+  it('does not link adjacent extracted blocks even when on the same page', async () => {
+    db.prepare("INSERT INTO blocks(paper_id,idx,page,text,lines,page_w,page_h) VALUES('a',12,1,'temperature observations','[]',100,100)").run();
+    refreshFts('a');
+    const [{ searchMatch: match }] = await search('measurements temperature');
+    expect(match).toMatchObject({ source: 'body', page: null, location: 'unverified' });
+    expect(matchedWords(match)).toEqual(['measurements', 'temperature']);
+  });
+
+  it('finds title, body and memo terms together without duplicating papers or linking partial locations', async () => {
+    const memo = await jsonRequest('/papers/a/highlights', 'POST', {
+      type: 'area', color: 'blue', position, note: 'Memo <img src=x onerror=evil()> 검증',
+    });
+    expect(memo.status).toBe(200);
+    const rows = await search('quantum resonat 검증');
+    expect(rows.map(({ id }) => id)).toEqual(['a']);
+    const [{ searchMatch: match }] = rows;
+    expect(match).toMatchObject({ source: 'title', page: null, highlightId: null, location: 'dispersed' });
+    expect([match, ...(match.related ?? [])].map((part) => [part.source, matchedWords(part)])).toEqual([
+      ['title', ['Quantum']], ['body', ['resonator']], ['note', ['검증']],
+    ]);
+    expect(match.related?.[1].snippet).toContain('<img src=x onerror=evil()>');
+    expect(await search('quantum resonat nonexistent')).toEqual([]);
+  });
+
+  it('preserves import state in search results while another job is active', async () => {
+    const job = db.prepare('INSERT INTO jobs(id,paper_id,kind,status,progress,message,error,created_at,updated_at) VALUES(?,?,?,?,0,?,?,?,?)');
+    job.run('pending', 'a', 'import', 'queued', null, null, '2026-01-03', '2026-01-03');
+    const get = async () => (await (await app.request('/api/papers?q=Quantum')).json())[0];
+    expect(await get()).toMatchObject({ hasPdf: false, importJob: { status: 'queued' } });
+    db.prepare("UPDATE jobs SET status='running', message='PDF 찾는 중' WHERE id='pending'").run();
+    expect(await get()).toMatchObject({ hasPdf: false, importJob: { status: 'running', message: 'PDF 찾는 중' } });
+    db.prepare("UPDATE jobs SET status='error', error='PDF 다운로드 실패' WHERE id='pending'").run();
+    job.run('other-job', 'a', 'translation', 'running', null, null, '2026-01-04', '2026-01-04');
+    expect(await get()).toMatchObject({ hasPdf: false, job: { kind: 'translation' }, importJob: { status: 'error', error: 'PDF 다운로드 실패' } });
+    db.prepare("DELETE FROM jobs WHERE id='pending'").run();
+    expect(await get()).toMatchObject({ hasPdf: false, importJob: null });
   });
 
   it('supplies comparison preflight text readiness rather than merely checking the block count', async () => {
@@ -164,7 +209,9 @@ describe('library paper and annotation search', () => {
     const created = await jsonRequest('/papers/a/highlights', 'POST', { type: 'text', color: 'yellow', position, text: 'Novel phonon boundary', note: '기억할 재현성' });
     expect(created.status).toBe(200);
     const { id } = await created.json() as { id: string };
-    expect(await search('재현성')).toEqual([expect.objectContaining({ id: 'a', searchMatch: { source: 'note', snippet: '기억할 재현성', highlightId: id, page: 3 } })]);
+    const noteResults = await search('재현성');
+    expect(noteResults).toMatchObject([{ id: 'a', searchMatch: { source: 'note', snippet: '기억할 재현성', highlightId: id, page: 3 } }]);
+    expect(matchedWords(noteResults[0].searchMatch)).toEqual(['재현성']);
     expect((await search('phonon'))[0]).toMatchObject({ searchMatch: { source: 'highlight', highlightId: id, page: 3 } });
     expect((await jsonRequest(`/highlights/${id}`, 'PATCH', { note: '수정한 calibrationmemo' })).status).toBe(200);
     expect(await search('재현성')).toEqual([]);

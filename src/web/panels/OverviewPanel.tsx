@@ -1,6 +1,5 @@
 import { ChevronDown, Copy, MessageCircle, Plus, RotateCw, Trash2, X } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { api } from '../api';
 import { AiUsageNotice } from '../components/AiUsageNotice';
 import { ChatBubble } from '../components/ChatBubbles';
@@ -97,7 +96,7 @@ export function OverviewPanel() {
         }}
       >
         <SummarySections open={open} setOpen={setOpen} />
-        <KeywordsSection open={open.keywords} onOpenChange={(on) => setOpen('keywords', on)} onFocusRequest={revealKeywords} />
+        <KeywordsSection open={open.keywords} inView={inView} onOpenChange={(on) => setOpen('keywords', on)} onFocusRequest={revealKeywords} />
         <DiscussionSection talk={talk} open={open.discussion} onOpenChange={(on) => setOpen('discussion', on)} />
         <details className="mx-3 my-2 text-[12px] text-fg-muted">
           <summary className="w-fit cursor-pointer rounded px-1 py-1">AI 사용 안내</summary>
@@ -133,6 +132,7 @@ export function OverviewPanel() {
 function OverviewSection({
   id,
   title,
+  disabled = false,
   open,
   onOpenChange,
   actions,
@@ -143,6 +143,7 @@ function OverviewSection({
   id: SectionId;
   title: string;
   open: boolean;
+  disabled?: boolean;
   onOpenChange(on: boolean): void;
   actions?: ReactNode;
   notice?: ReactNode;
@@ -156,6 +157,7 @@ function OverviewSection({
           id={`overview-${id}`}
           className="flex min-w-0 items-center gap-1.5 rounded-md py-1 pr-1 text-left"
           aria-expanded={open}
+          disabled={disabled}
           onClick={() => onOpenChange(!open)}
         >
           <ChevronDown size={14} className={`shrink-0 text-fg-muted transition-transform duration-200 ${open ? '' : '-rotate-90'}`} />
@@ -235,7 +237,7 @@ function GenerationNotice({ label, generation }: {
         <RetryNotice onRetry={h.retryLoad} label="상태 다시 불러오기">{label} 작업 상태를 불러오지 못했습니다. {h.loadError}</RetryNotice>
       )}
       {starting && <Spinner text={`${label} 생성 준비 중…`} />}
-      {h.running && <JobBar job={h.job} onCancel={() => void h.cancel()} />}
+      {h.running && <JobBar job={h.job} onCancel={() => void h.cancel()} label={`${label} 생성 중…`} />}
       {failure && (
         <RetryNotice onRetry={() => void start()} label="AI 생성 다시 시도" disabled={!h.loaded}>{label}: {failure}</RetryNotice>
       )}
@@ -250,7 +252,7 @@ function GenerationNotice({ label, generation }: {
 }
 
 /** Clips long content to `maxPx` with a fade and a 더 보기 toggle. */
-function Clamp({ maxPx, children }: { maxPx: number; children: ReactNode }) {
+function Clamp({ maxPx, children, revealOnFocus = false }: { maxPx: number; children: ReactNode; revealOnFocus?: boolean }) {
   const innerRef = useRef<HTMLDivElement>(null);
   const [over, setOver] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -268,7 +270,25 @@ function Clamp({ maxPx, children }: { maxPx: number; children: ReactNode }) {
   const clipped = over && !expanded;
   return (
     <div>
-      <div className="relative overflow-hidden" style={clipped ? { maxHeight: maxPx } : undefined}>
+      <div
+        className="relative overflow-hidden"
+        style={clipped ? { maxHeight: maxPx } : undefined}
+        onFocusCapture={revealOnFocus && clipped ? (event) => {
+          const chip = event.target;
+          if (!chip.matches('button[aria-haspopup="dialog"]')) return;
+          const clip = event.currentTarget;
+          const target = chip.getBoundingClientRect();
+          const bounds = clip.getBoundingClientRect();
+          // The browser can scroll an overflow:hidden box itself when focus enters it.
+          if (clip.scrollTop || target.bottom > bounds.bottom - 48) {
+            clip.scrollTop = 0;
+            setExpanded(true);
+            requestAnimationFrame(() => {
+              if (document.activeElement === chip) chip.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            });
+          }
+        } : undefined}
+      >
         <div ref={innerRef}>{children}</div>
         {clipped && (
           <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: 'linear-gradient(to bottom, transparent, var(--pr-surface))' }} />
@@ -294,7 +314,7 @@ function Clamp({ maxPx, children }: { maxPx: number; children: ReactNode }) {
 
 const HOVER_MS = 150;
 
-function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean; onOpenChange(on: boolean): void; onFocusRequest(): void }) {
+function KeywordsSection({ open, inView, onOpenChange, onFocusRequest }: { open: boolean; inView: boolean; onOpenChange(on: boolean): void; onFocusRequest(): void }) {
   const { paper } = usePaper();
   const { termsVersion, keywordsFocus } = useViewer();
   const toast = useToast();
@@ -303,7 +323,8 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
   const [termsLoading, setTermsLoading] = useState(true);
   const [termsError, setTermsError] = useState<string | null>(null);
   const termLoad = useRef<AbortController | null>(null);
-  const [hover, setHover] = useState<{ term: TermDto; rect: DOMRect } | null>(null);
+  const [popup, setPopup] = useState<{ term: TermDto; trigger: HTMLButtonElement; active: boolean } | null>(null);
+  const popupId = useId();
   const timers = useRef<{ open?: ReturnType<typeof setTimeout>; close?: ReturnType<typeof setTimeout> }>({});
   const sectionRef = useRef<HTMLElement>(null);
   const focusSeen = useRef(0);
@@ -345,46 +366,51 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
     sectionRef.current?.scrollIntoView({ block: 'start' });
   }, [keywordsFocus, onFocusRequest]);
 
-  const showTerm = (term: TermDto, el: HTMLElement, delay: number) => {
-    clearTimeout(timers.current.close);
+  const clearTimers = useCallback(() => {
     clearTimeout(timers.current.open);
-    timers.current.open = setTimeout(() => setHover({ term, rect: el.getBoundingClientRect() }), delay);
+    clearTimeout(timers.current.close);
+  }, []);
+  const dismiss = useCallback(() => {
+    clearTimers();
+    setPopup(null);
+  }, [clearTimers]);
+  const preview = (term: TermDto, trigger: HTMLButtonElement) => {
+    if (popup?.active) return;
+    clearTimers();
+    timers.current.open = setTimeout(() => setPopup({ term, trigger, active: false }), HOVER_MS);
   };
   const hideSoon = () => {
-    clearTimeout(timers.current.open);
-    clearTimeout(timers.current.close);
-    timers.current.close = setTimeout(() => setHover(null), HOVER_MS);
+    if (popup?.active) return;
+    clearTimers();
+    timers.current.close = setTimeout(() => setPopup(null), HOVER_MS);
   };
-  const keep = () => clearTimeout(timers.current.close);
-  useEffect(
-    () => () => {
-      clearTimeout(timers.current.open);
-      clearTimeout(timers.current.close);
-    },
-    [],
-  );
+  useEffect(() => clearTimers, [clearTimers]);
   useEffect(() => {
-    if (!open) setHover(null);
-  }, [open]);
-  // The popover is fixed on screen: scrolling or Esc dismisses it.
+    dismiss();
+  }, [open, inView, paper.id, dismiss]);
   useEffect(() => {
-    if (!hover) return;
-    const close = () => setHover(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+    if (!popup) return;
+    const onDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !popup.trigger.parentElement?.contains(event.target)) dismiss();
     };
-    window.addEventListener('scroll', close, true);
-    window.addEventListener('keydown', onKey);
+    const onScroll = (event: Event) => {
+      if (!popup.active && event.target instanceof Node && event.target.contains(popup.trigger)) dismiss();
+    };
+    document.addEventListener('pointerdown', onDown);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
-      window.removeEventListener('scroll', close, true);
-      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('scroll', onScroll, true);
     };
-  }, [hover]);
+  }, [popup, dismiss]);
 
   const remove = async (t: TermDto) => {
     try {
       await api(`/api/terms/${t.id}`, { method: 'DELETE' });
-      setHover(null);
+      if (popup?.trigger.parentElement?.contains(document.activeElement)) {
+        sectionRef.current?.querySelector<HTMLButtonElement>('#overview-keywords')?.focus({ preventScroll: true });
+      }
+      setPopup((current) => current?.term.id === t.id ? null : current);
       await reload();
       toast('삭제했습니다');
     } catch (e) {
@@ -435,59 +461,113 @@ function KeywordsSection({ open, onOpenChange, onFocusRequest }: { open: boolean
         </p>
       )}
       {!!terms?.length && (
-        <Clamp maxPx={88}>
+        <Clamp maxPx={88} revealOnFocus>
           <ul className="flex flex-wrap gap-1.5">
-            {terms.map((t) => (
-              <li key={t.id} className="min-w-0 max-w-full">
-                <button
-                  className="h-8 max-w-full truncate rounded-full bg-sunken px-3 text-[13px] text-fg transition-colors duration-150 hover:bg-hover"
-                  aria-expanded={hover?.term.id === t.id}
-                  onPointerEnter={(e) => showTerm(t, e.currentTarget, HOVER_MS)}
+            {terms.map((t) => {
+              const shown = inView && open && popup?.term.id === t.id ? popup : null;
+              return (
+                <li
+                  key={t.id}
+                  className="min-w-0 max-w-full"
                   onPointerLeave={hideSoon}
-                  onFocus={(e) => showTerm(t, e.currentTarget, 0)}
-                  onBlur={hideSoon}
-                  onClick={(e) => showTerm(t, e.currentTarget, 0)}
+                  onBlur={(event) => {
+                    if (shown?.active && !event.currentTarget.contains(event.relatedTarget)) dismiss();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Escape' || !shown) return;
+                    event.stopPropagation();
+                    dismiss();
+                    shown.trigger.focus({ preventScroll: true });
+                  }}
                 >
-                  {t.term}
-                </button>
-              </li>
-            ))}
+                  <button
+                    className="h-8 max-w-full truncate rounded-full bg-sunken px-3 text-[13px] text-fg transition-colors duration-150 hover:bg-hover focus-visible:outline-offset-[-2px]"
+                    aria-haspopup="dialog"
+                    aria-expanded={!!shown}
+                    aria-controls={shown ? popupId : undefined}
+                    onPointerEnter={(event) => {
+                      if (event.pointerType === 'mouse') preview(t, event.currentTarget);
+                    }}
+                    onPointerLeave={hideSoon}
+                    onClick={(event) => {
+                      clearTimers();
+                      setPopup(shown?.active ? null : { term: t, trigger: event.currentTarget, active: true });
+                    }}
+                  >
+                    {t.term}
+                  </button>
+                  {shown && <KeywordPopover
+                    id={popupId}
+                    term={t}
+                    trigger={shown.trigger}
+                    active={shown.active}
+                    onEnter={clearTimers}
+                    onDelete={() => void remove(t)}
+                  />}
+                </li>
+              );
+            })}
           </ul>
         </Clamp>
       )}
-      {hover && <KeywordPopover term={hover.term} rect={hover.rect} onEnter={keep} onLeave={hideSoon} onDelete={() => void remove(hover.term)} />}
     </OverviewSection>
   );
 }
 
-function KeywordPopover({ term, rect, onEnter, onLeave, onDelete }: { term: TermDto; rect: DOMRect; onEnter(): void; onLeave(): void; onDelete(): void }) {
+function KeywordPopover({ id, term, trigger, active, onEnter, onDelete }: {
+  id: string;
+  term: TermDto;
+  trigger: HTMLButtonElement;
+  active: boolean;
+  onEnter(): void;
+  onDelete(): void;
+}) {
   const { jumpToPage } = useViewer();
   const ref = useRef<HTMLDivElement>(null);
-  const [top, setTop] = useState(rect.bottom + 6);
 
-  // Below the chip, or above it when it would run off the window.
   useLayoutEffect(() => {
-    const h = ref.current?.offsetHeight ?? 0;
-    setTop(rect.bottom + 6 + h > innerHeight - 8 ? Math.max(8, rect.top - 6 - h) : rect.bottom + 6);
-  }, [rect, term]);
+    const el = ref.current;
+    if (!el) return;
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const h = el.offsetHeight;
+      const top = rect.bottom + 6 + h <= innerHeight - 8 ? rect.bottom + 6 : rect.top - 6 - h;
+      el.style.top = `${clamp(top, 8, Math.max(8, innerHeight - h - 8))}px`;
+      el.style.left = `${clamp(rect.left, 8, Math.max(8, innerWidth - el.offsetWidth - 8))}px`;
+    };
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(el);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [trigger]);
+  useLayoutEffect(() => {
+    if (active) ref.current?.focus({ preventScroll: true });
+  }, [active]);
 
-  return createPortal(
+  // Keep the fixed card beside its trigger in DOM order: Tab goes to its actions,
+  // then continues with the dictionary instead of jumping to the end of the app.
+  return (
     <div
+      id={id}
       ref={ref}
+      tabIndex={-1}
       role="dialog"
       aria-label={term.term}
-      className="pr-tip fixed z-[80] w-[320px] rounded-xl border border-line bg-raised p-3 shadow-pop"
-      style={{ top, left: clamp(rect.left, 8, innerWidth - 328) }}
+      aria-describedby={`${id}-definition`}
+      className="pr-tip fixed z-[80] max-h-[calc(100dvh-16px)] w-[320px] max-w-[calc(100vw-16px)] overflow-auto rounded-xl border border-line bg-raised p-3 shadow-pop"
       onPointerEnter={onEnter}
-      onPointerLeave={onLeave}
-      onFocus={onEnter}
-      onBlur={onLeave}
     >
       <div>
         <span className="text-[14px] font-semibold text-fg">{term.term}</span>
         {term.ko !== term.term && <span className="ml-1.5 text-[13px] text-accent">{term.ko}</span>}
       </div>
-      <p className="mt-1 text-[13px] leading-relaxed text-fg">{term.definition}</p>
+      <p id={`${id}-definition`} className="mt-1 text-[13px] leading-relaxed text-fg">{term.definition}</p>
       {term.inPaper && (
         <p className="mt-1.5 text-[12.5px] leading-relaxed text-fg-muted">
           <span className="font-medium">이 논문에서</span> {term.inPaper}
@@ -502,8 +582,7 @@ function KeywordPopover({ term, rect, onEnter, onLeave, onDelete }: { term: Term
           <Trash2 size={13} />
         </button>
       </div>
-    </div>,
-    document.body,
+    </div>
   );
 }
 
@@ -514,7 +593,7 @@ function splitSummary(md: string): { tldr: string; rest: string } {
   const sections = splitSections(md);
   const tldr = sections.find((s) => s.title?.startsWith('3줄 요약'));
   const rest = sections
-    .filter((s) => s !== tldr)
+    .filter((s) => s !== tldr && s.body.trim())
     .map((s) => (s.title ? `#### ${s.title}\n\n${s.body}` : s.body))
     .join('\n\n')
     .trim();
@@ -549,7 +628,7 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
     } else if (artifact === null) {
       status = <p className="text-[13px] text-fg-muted">저장된 요약이 없습니다.</p>;
     } else if (!tldr) {
-      status = <p className="text-[13px] text-fg-muted">저장된 3줄 요약이 없습니다. 아래에서 자세한 요약을 펼쳐 보세요.</p>;
+      status = <p className="text-[13px] text-fg-muted">{rest ? '저장된 3줄 요약이 없습니다. 아래에서 자세한 요약을 펼쳐 보세요.' : '저장된 3줄 요약이 없습니다.'}</p>;
     }
   }
   const badge = artifact && !h.running && (
@@ -587,12 +666,16 @@ function SummarySections({ open, setOpen }: { open: OpenState; setOpen(id: Secti
         {tldr ? <Markdown text={tldr} /> : status}
         {tldr && badge}
       </OverviewSection>
-      <OverviewSection id="summary" title="자세한 요약" open={open.summary} onOpenChange={(on) => setOpen('summary', on)} actions={copyAction('자세한 요약', rest)}>
-        {rest && (
-          <Clamp maxPx={320}>
-            <Markdown text={rest} />
-          </Clamp>
-        )}
+      <OverviewSection
+        id="summary"
+        title="자세한 요약"
+        open={!!rest && open.summary}
+        disabled={!rest}
+        onOpenChange={(on) => setOpen('summary', on)}
+        actions={copyAction('자세한 요약', rest)}
+        notice={!rest && artifact !== undefined && !generating && !error && <p className="text-[13px] text-fg-muted">저장된 자세한 요약이 없습니다.</p>}
+      >
+        {rest && <Clamp maxPx={320}><Markdown text={rest} /></Clamp>}
         {rest && badge}
       </OverviewSection>
     </>
