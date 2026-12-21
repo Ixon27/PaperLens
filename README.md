@@ -53,11 +53,11 @@ PDF 읽기·하이라이트·메모·목록 내보내기는 AI 없이도 가능�
 
 ## 화면 미리보기
 
-**이전 배포판의 화면 예시.** 사용자 자료가 아닌 샘플 논문·문항으로 촬영했다. `Demo model`은 테스트용 응답이며, 실제 제공자의 학술 분석 결과를 뜻하지 않는다. 현재 소스에서는 읽기 도구와 라이브러리 목록 배치가 바뀌었다.
+사용자 자료가 아닌 샘플 논문·문항으로 촬영한 `0.6.4` 화면 예시다. `Demo model`은 테스트용 응답이며, 실제 제공자의 학술 분석 결과를 뜻하지 않는다.
 
-| 라이브러리 | 퀴즈 — 선택 직후 정답·해설 표시 |
-|---|---|
-| [![샘플 논문이 있는 PaperLens 라이브러리](assets/screenshots/library.png)](assets/screenshots/library.png) | [![샘플 퀴즈에서 보기 선택 후 정답과 해설을 표시한 PaperLens](assets/screenshots/quiz.png)](assets/screenshots/quiz.png) |
+| 라이브러리 · 나란히 미리보기 | 원문 읽기 · 번역 · 심층 분석 | 퀴즈 — 선택 직후 정답·해설 표시 |
+|---|---|---|
+| [![폴더와 나란히 PDF 미리보기가 열린 PaperLens 라이브러리](assets/screenshots/library.png)](assets/screenshots/library.png) | [![PDF 원문, 나란히 번역, 심층 분석이 함께 열린 PaperLens 읽기 화면](assets/screenshots/reader.png)](assets/screenshots/reader.png) | [![샘플 퀴즈에서 보기 선택 후 정답과 해설을 표시한 PaperLens](assets/screenshots/quiz.png)](assets/screenshots/quiz.png) |
 
 이미지를 누르면 크게 볼 수 있다.
 
