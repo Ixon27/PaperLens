@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { Link, useLocation, useSearch } from 'wouter';
 import {
   ArrowLeft,
+  ArrowRight,
   BookOpen,
   ChevronRight,
   Download,
@@ -129,6 +130,7 @@ export async function uploadPdfBatch(files: File[], field: FieldId | null, folde
 }
 
 const isPdfDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+const hasModal = () => !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
 
 /** `오늘`, `어제`, `3일 전`, then a calendar date. */
 function openedLabel(iso: string): string {
@@ -216,7 +218,6 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const [folderEditor, setFolderEditor] = useState<FolderDto | 'new' | null>(null);
   const [editingPaper, setEditingPaper] = useState<PaperDto | null>(null);
   const [managing, setManaging] = useState<{ papers: PaperDto[]; hiddenCount: number } | null>(null);
-  const [importOpen, setImportOpen] = useState(false);
   const [input, setInput] = useState('');
   const [importField, setImportField] = useState<FieldId | 'auto'>(() => {
     const stored = localStorage.getItem('pr.importField');
@@ -228,6 +229,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const [drop, setDrop] = useState(false);
   const importInFlight = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const linkRef = useRef<HTMLInputElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const settingsTitle = window.paperReaderDesktop ? `설정 (${SETTINGS_SHORTCUT})` : '설정';
@@ -250,8 +252,10 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const currentFolder = folder.startsWith('field:') ? undefined : folders.find((item) => item.id === folder);
   const needsFolder = folder !== 'all' && folder !== 'unfiled' && !fieldFolder && !currentFolder;
   const destination = currentFolder?.id;
-  const destinationName = currentFolder ? `내 폴더에 추가: ${currentFolder.name}` : '내 폴더 미지정 · 기존 논문의 소속 유지';
-  const importFieldLabel = importField === 'auto' ? '나중에 선택' : FIELD_LABELS[importField];
+  const destinationName = currentFolder ? `내 폴더에 추가: ${currentFolder.name}` : '내 폴더 미지정';
+  const importFieldLabel = importField === 'auto' ? null : FIELD_LABELS[importField];
+  const importDisabled = importing !== null || needsFolder || undoing;
+  const linkError = importFeedback?.kind === 'link' && importFeedback.failures.length > 0;
   const title = folder === 'all'
     ? reading === 'all' ? '전체 논문' : readingLabel(reading)
     : folder === 'unfiled' ? '내 폴더 미지정' : fieldFolder?.name ?? currentFolder?.name ?? '폴더';
@@ -490,38 +494,47 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
         if (result.addition) additions.push(result.addition);
         if (context.destination && !result.folderIds.includes(context.destination)) redirected++;
       }
+      const paper = successes.find((result) => !result.duplicate) ?? successes[0];
+      if (paper && kind === 'link') setInput('');
+
+      // A clean single import goes straight to the live PDF job. Keep batch results, undo
+      // and retries in the library, and never replace a view chosen during the request.
+      const sameView = () => folderRef.current === context.folder && viewState.current === initialView &&
+        !selectionRef.current && !hasModal();
+      if (paper && successes.length === 1 && !previous && !failures.length && !additions.length && !redirected &&
+          (kind === 'link' || !linkRef.current?.value.trim()) && sameView()) {
+        if (paper.duplicate) toast('이미 라이브러리에 있는 논문입니다');
+        viewState.current = { ...initialView, paperId: paper.paperId };
+        navigate(readHref(paper.paperId));
+        return;
+      }
+
       const duplicates = successes.length - imported;
       const note = [
         previous?.note,
-        imported > 0 && `${imported}편을 가져왔습니다`,
+        imported > 0 && `라이브러리에 ${imported}편을 추가했습니다`,
         duplicates > 0 && `이미 있던 논문 ${duplicates}개를 확인했습니다`,
         redirected > 0 && `대상 폴더가 없어 ${redirected}편을 해당 폴더에 추가하지 못했습니다`,
       ].filter(Boolean).join(' · ');
-      const paper = successes.find((result) => !result.duplicate) ?? successes[0];
       setImportFeedback({ kind, context, note, failures, additions, linkPaperId: kind === 'link' ? paper?.paperId : undefined });
       if (!paper) return;
-      if (kind === 'link') setInput('');
 
       const papers = await loadLibrary();
       if (!mounted.current) return;
       const importedPaper = papers?.find(({ id }) => id === paper.paperId);
-      const current = viewState.current;
-      if (folderRef.current === context.folder && current.q === initialView.q && current.filter === initialView.filter &&
-          current.reading === initialView.reading && (!initialView.paperId || current.paperId === initialView.paperId) &&
-          importedPaper && matchesFolder(importedPaper, context.folder)) {
+      if (sameView() && importedPaper && matchesFolder(importedPaper, context.folder)) {
         setView({ q: '', filter: 'all', reading: 'all', paperId: paper.paperId });
         if (!failures.length) setDisclosure('auto');
       } else if (queryRef.current) {
         void loadSearch(queryRef.current);
       }
-      setImportOpen(false);
     } catch (error) {
       if (mounted.current) setImportFeedback({ kind, context, failures: [{ message: (error as Error).message }] });
     } finally {
       importInFlight.current = false;
       if (mounted.current) setImporting(null);
     }
-  }, [destination, destinationName, folder, importField, loadLibrary, loadSearch, needsFolder, undoing, viewState]);
+  }, [destination, destinationName, folder, importField, loadLibrary, loadSearch, navigate, needsFolder, toast, undoing, viewState]);
 
   const retryPdfFiles = (files: File[]) => {
     if (importFeedback) void doImport(files, importFeedback);
@@ -560,7 +573,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
 
   useEffect(() => {
     let depth = 0;
-    const canDrop = () => !needsFolder && !undoing && !importInFlight.current && !document.querySelector('dialog[open]:not(:has(.library-import)), [role="dialog"][aria-modal="true"]');
+    const canDrop = () => !needsFolder && !undoing && !importInFlight.current && !hasModal();
     const enter = (event: DragEvent) => {
       if (!isPdfDrag(event)) return;
       event.preventDefault();
@@ -693,23 +706,51 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             <Settings size={17} aria-hidden />
           </button>
         )}
-        <button
-          ref={controlsGlass}
-          type="button"
-          className="library-quiet library-glass-tools no-drag"
-          disabled={importing !== null || needsFolder || undoing}
-          aria-busy={importing !== null}
-          aria-haspopup="dialog"
-          onClick={() => setImportOpen(true)}
-        >
-          <Download size={17} aria-hidden />
-          {importing ? '가져오는 중…' : '가져오기'}
+        <form className="library-import no-drag" aria-label="논문 가져오기" aria-busy={importing !== null} onSubmit={(event) => {
+          event.preventDefault();
+          if (input.trim()) void doImport(input.trim());
+        }}>
+          <div className="library-import-link pr-input">
+            <input
+              ref={linkRef}
+              aria-label="DOI, arXiv 또는 OpenAlex 링크"
+              placeholder="DOI · arXiv · OpenAlex 링크"
+              autoComplete="off" autoCapitalize="off" spellCheck={false}
+              value={input} readOnly={!!importing}
+              aria-invalid={linkError || undefined}
+              aria-describedby={linkError ? 'library-import-errors' : undefined}
+              onChange={(event) => {
+                setInput(event.target.value);
+                if (linkError) setImportFeedback(null);
+              }}
+            />
+            <button type="submit" disabled={importDisabled || !input.trim()} aria-label="링크로 가져오기" title="링크로 가져오기 (Enter)">
+              <span>{importing === 'link' ? '확인 중…' : '가져오기'}</span>
+              <ArrowRight size={16} aria-hidden />
+            </button>
+          </div>
+          <select aria-label="가져올 논문의 분야" title={importFieldLabel ?? '분야는 나중에 선택할 수 있습니다'}
+            className={inputCls} value={importField} disabled={importDisabled} onChange={(event) => {
+              const value = event.target.value;
+              const field = isFieldId(value) ? value : 'auto';
+              setImportField(field);
+              localStorage.setItem('pr.importField', field);
+            }}>
+            <option value="auto">분야 미정</option>
+            {FIELDS.map((field) => <option key={field} value={field}>{FIELD_LABELS[field]}</option>)}
+          </select>
+        </form>
+        <button ref={controlsGlass} type="button" className="library-quiet library-glass-tools no-drag"
+          disabled={importDisabled} aria-busy={importing === 'pdf'} onClick={pickPdfs}>
+          <FileUp size={17} aria-hidden />
+          {importing === 'pdf' ? 'PDF 읽는 중…' : 'PDF 선택'}
         </button>
+        {pdfPicker}
       </header>
 
       <div className="library-content">
-        {importing && !importOpen && <p role="status" className="sr-only">논문을 가져오는 중입니다.</p>}
-        {importFeedback && !importOpen && (
+        {importing && <p role="status" className="sr-only">{importing === 'link' ? '논문 정보를 확인하는 중입니다.' : 'PDF를 읽는 중입니다.'}</p>}
+        {importFeedback && (
           <section className="library-feedback" aria-label="가져오기 결과">
             <div className="library-feedback-heading">
               <p role="status">{importFeedback.note || '논문을 가져오지 못했습니다'}</p>
@@ -729,7 +770,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                   ))}
                 </ul>
               )}
-              <ImportErrors failures={importFeedback.failures} />
+              <ImportErrors id="library-import-errors" failures={importFeedback.failures} />
             </div>
             <div className="library-feedback-actions">
               {importFeedback.kind === 'pdf' && (
@@ -741,7 +782,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                   {undoing ? '취소 중…' : '폴더 추가 실행 취소'}
                 </button>
               )}
-              {importFeedback.linkPaperId && <Link href={readHref(importFeedback.linkPaperId)} className="library-quiet">원문 읽기</Link>}
+              {importFeedback.linkPaperId && <Link href={readHref(importFeedback.linkPaperId)} className="library-quiet">논문 열기</Link>}
             </div>
           </section>
         )}
@@ -813,7 +854,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             ) : !sortedAll.length && !loadError ? (
               <div className="library-state">
                 <h2>아직 라이브러리에 논문이 없습니다</h2>
-                <p>위에서 가져오거나 PDF를 이 창에 끌어다 놓으세요.</p>
+                <p>위에 DOI나 링크를 붙여넣거나 이 창에 PDF를 끌어다 놓으세요.</p>
               </div>
             ) : !visible.length && !loadError ? (
               <div className="library-state">
@@ -1022,54 +1063,6 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       </div>
 
       {editingPaper && <MetadataDialog paper={editingPaper} onSaved={() => void reload()} onClose={() => setEditingPaper(null)} />}
-      {!importOpen && pdfPicker}
-      {importOpen && (
-        <Dialog title="논문 가져오기" onClose={() => setImportOpen(false)} dismissible={!importing}>
-          <form className="library-import" aria-busy={importing !== null} onSubmit={(event) => {
-            event.preventDefault();
-            if (input.trim()) void doImport(input.trim());
-          }}>
-            <p className="library-import-destination">
-              <strong>{destinationName}</strong>
-              <span>{destination ? '다른 폴더 소속은 유지됩니다. 기존 논문의 폴더 추가는 실행 취소할 수 있습니다.' : '새 논문은 분야에 따라 자동 정리합니다.'}</span>
-            </p>
-            <Field label="가져올 논문의 분야">
-              <select className={inputCls} value={importField} disabled={!!importing} onChange={(event) => {
-                const value = event.target.value;
-                const field = isFieldId(value) ? value : 'auto';
-                setImportField(field);
-                localStorage.setItem('pr.importField', field);
-              }}>
-                <option value="auto">나중에 선택</option>
-                {FIELDS.map((field) => <option key={field} value={field}>{FIELD_LABELS[field]}</option>)}
-              </select>
-            </Field>
-            <button type="button" className={btnCls} disabled={!!importing} onClick={pickPdfs}>
-              <FileUp size={15} aria-hidden /> {importing === 'pdf' ? 'PDF 가져오는 중…' : importFeedback?.kind === 'pdf' && importFeedback.failures.length ? '다른 PDF 선택' : 'PDF 파일 선택'}
-            </button>
-            {pdfPicker}
-            <Field label="DOI, arXiv 또는 OpenAlex">
-              <input className={inputCls} placeholder="링크 또는 식별자" autoComplete="off" value={input} readOnly={!!importing}
-                aria-describedby={importFeedback?.kind === 'link' && importFeedback.failures.length ? 'library-import-errors' : undefined}
-                onChange={(event) => {
-                  setInput(event.target.value);
-                  if (importFeedback?.kind === 'link' && !importFeedback.note) setImportFeedback(null);
-                }} />
-            </Field>
-            <button className={primaryBtnCls} disabled={!input.trim() || !!importing}>
-              {importing === 'link' ? '링크 확인 중…' : '링크로 가져오기'}
-            </button>
-            {importing && <p role="status" className="sr-only">논문을 가져오는 중입니다.</p>}
-            {importFeedback && <ImportErrors id="library-import-errors" failures={importFeedback.failures} />}
-            {importFeedback?.kind === 'pdf' && (
-              <div className="library-feedback-actions">
-                <PdfImportActions failures={importFeedback.failures} destinationName={importFeedback.context.destinationName} disabled={!!importing} canChoose={false} onChoose={pickPdfs} onRetry={retryPdfFiles} />
-              </div>
-            )}
-            {drop && <DropTarget folder={destinationName} field={importFieldLabel} />}
-          </form>
-        </Dialog>
-      )}
       {exportOpen && <LibraryExportDialog all={sortedAll} visible={listReady ? visible : []} selected={selected} onClose={() => setExportOpen(false)} />}
       {folderEditor && (
         <FolderNameDialog
@@ -1118,7 +1111,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           }}
         />
       )}
-      {drop && !importOpen && <DropTarget folder={destinationName} field={importFieldLabel} />}
+      {drop && <DropTarget folder={currentFolder?.name} field={importFieldLabel} />}
     </div>
   );
 }
@@ -1205,12 +1198,14 @@ export function LibrarySearchMatch({ match, paperId }: { match: PaperSearchMatch
   return <p className="library-match">{content}</p>;
 }
 
-function DropTarget({ folder, field }: { folder: string; field: string }) {
+function DropTarget({ folder, field }: { folder?: string; field: string | null }) {
+  const target = [folder && `폴더: ${folder}`, field && `분야: ${field}`].filter(Boolean).join(' · ');
   return (
     <div className="library-drop" aria-hidden>
       <div>
         <FileUp size={22} />
-        <span><strong>여기에 PDF를 놓아 가져오기</strong><small>{folder} · 분야: {field}</small></span>
+        <strong>놓으면 가져옵니다</strong>
+        <small>{target || '여러 PDF도 한 번에 가져옵니다'}</small>
       </div>
     </div>
   );

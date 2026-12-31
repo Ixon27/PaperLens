@@ -222,11 +222,20 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const panelContent = useRef<HTMLDivElement>(null);
   const focusPanel = useRef(false);
 
-  const importJob = useJob('import', { onFinish: () => void reloadPaper() });
+  const importJob = useJob('import');
+  const latestImport = importJob.job ?? paper.importJob;
+  // The PDF may finish between the opening response and the first job lookup,
+  // before there is a live subscription to deliver a finish event.
+  const refreshImport = !!importJob.job && !importJob.running &&
+    (importJob.job.id !== paper.importJob?.id || importJob.job.status !== paper.importJob.status);
+  useEffect(() => {
+    if (refreshImport) void reloadPaper();
+  }, [refreshImport, reloadPaper]);
+  const preparingPdf = !paper.hasPdf && (latestImport?.status === 'queued' || latestImport?.status === 'running' || refreshImport);
   const notesOpen = panelVisible && tab === 'highlights';
   const overviewOpen = panelVisible && tab === 'overview';
   const fullPanel = !compact && panelVisible && pdfMode === 'full-panel';
-  const translationUnavailable = !paper.hasPdf ? 'PDF를 추가하면 번역을 볼 수 있습니다.' : noText ? SCAN_TEXT : null;
+  const translationUnavailable = preparingPdf ? 'PDF가 준비되면 번역할 수 있습니다.' : !paper.hasPdf ? 'PDF를 추가하면 번역을 볼 수 있습니다.' : noText ? SCAN_TEXT : null;
   const translationOpen = !translationUnavailable && showTranslation;
   const translationVisible = translationOpen && !fullPanel && (!compact || primaryPane === 'translation');
   const documentVisible = !fullPanel && (!compact || (!panelVisible && !translationVisible));
@@ -394,14 +403,14 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
             </ReaderToolsMenu>
           </div>
         </div>
-        {translationUnavailable && <p id="reader-translation-reason" className="reader-translation-reason">{translationUnavailable}</p>}
+        {translationUnavailable && <p id="reader-translation-reason" className={preparingPdf ? 'sr-only' : 'reader-translation-reason'}>{translationUnavailable}</p>}
       </header>
       {reloadError && (
         <p className="border-b border-line px-4 py-2 text-danger" role="alert">
           논문 정보를 새로 불러오지 못했습니다. {reloadError} <button className="ml-2 underline" onClick={() => void reloadPaper()}>다시 시도</button>
         </p>
       )}
-      {paper.field === null && <FieldConfirmBar key={paper.id} />}
+      {paper.field === null && !preparingPdf && <FieldConfirmBar key={paper.id} />}
       <div
         className="reader-stage"
         data-compact={compact || undefined}
@@ -413,7 +422,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
         <div className="reader-source" id="reader-source">
           <div className="reader-pdf" id="reader-pdf" aria-hidden={!documentVisible || undefined} tabIndex={-1}
             ref={(node) => { pdfRef.current = node; if (node) node.inert = !documentVisible; }}>
-            {paper.hasPdf ? <PdfPane /> : <PdfDropZone importJob={importJob} />}
+            {paper.hasPdf ? <PdfPane /> : preparingPdf ? <PdfProgress importJob={importJob} /> : <PdfDropZone importJob={importJob} />}
           </div>
           {!compact && translationVisible && <Separator value={trSplit} min={0.3} max={0.7} label="원문 너비" controls="reader-pdf" onChange={setTrSplit} storageKey={TR_SPLIT_KEY} />}
           <section className="reader-translation" id="reader-translation" aria-label="번역문"
@@ -456,19 +465,55 @@ function Blocked({ text }: { text: string }) {
   return <p className="reader-blocked">{text}</p>;
 }
 
+function PdfProgress({ importJob }: { importJob: JobHandle }) {
+  return (
+    <div className="reader-empty h-full p-6">
+      <FileText size={28} strokeWidth={1.5} aria-hidden="true" />
+      {importJob.running ? (
+        <>
+          <h2>PDF 가져오는 중…</h2>
+          <div className="w-full max-w-md">
+            <JobBar job={importJob.job} onCancel={() => void importJob.cancel()} label="PDF 가져오는 중" />
+          </div>
+        </>
+      ) : importJob.loadError ? (
+        <div role="alert">{importJob.loadError} <button className="reader-button" onClick={importJob.retryLoad}>다시 시도</button></div>
+      ) : <Spinner text="PDF 준비 중…" />}
+    </div>
+  );
+}
+
 type PdfAttachFailure = { fileName: string; message: string; retryFile?: File };
 
 function PdfDropZone({ importJob }: { importJob: JobHandle }) {
   const { paper, reloadPaper } = usePaper();
   const [over, setOver] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  const [fetchError, setFetchError] = useState('');
   const [failure, setFailure] = useState<PdfAttachFailure | null>(null);
   const uploadInFlight = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const chooseRef = useRef<HTMLButtonElement>(null);
 
+  const findPdf = async () => {
+    if (uploadInFlight.current || fetching) return;
+    setFetching(true);
+    setFetchError('');
+    try {
+      const { jobId } = await api<{ jobId?: string }>(`/api/papers/${paper.id}/pdf/fetch`, { method: 'POST' });
+      if (jobId) importJob.attach(jobId);
+      else await reloadPaper();
+    } catch (error) {
+      setFetchError((error as Error).message);
+    } finally {
+      setFetching(false);
+    }
+  };
+
   const upload = async (file: File | undefined) => {
-    if (!file || uploadInFlight.current || uploading || importJob.running) return;
+    if (!file || uploadInFlight.current || uploading || fetching) return;
+    setFetchError('');
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
       setFailure({ fileName: file.name, message: 'PDF 파일만 붙일 수 있습니다.' });
       return;
@@ -491,25 +536,14 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
     }
   };
 
-  if (importJob.running) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-8">
-        <div className="text-[14px] text-fg-muted">PDF 가져오는 중…</div>
-        <div className="w-full max-w-md">
-          <JobBar job={importJob.job} onCancel={() => void importJob.cancel()} />
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div
       className="reader-dropzone"
       data-over={over || undefined}
-      aria-busy={uploading}
+      aria-busy={uploading || fetching}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!uploadInFlight.current && !uploading) setOver(true);
+        if (!uploadInFlight.current && !uploading && !fetching) setOver(true);
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
@@ -527,9 +561,17 @@ function PdfDropZone({ importJob }: { importJob: JobHandle }) {
         <p>이 논문에 첨부할 PDF를 선택하거나 여기에 끌어다 놓으세요.</p>
         {importJob.job?.message && importJob.job.status === 'done' && <div className="text-[13px] text-warning">{importJob.job.message}</div>}
         {importJob.job?.status === 'error' && <div role="alert" className="text-[13px] text-danger">{importJob.job.error}</div>}
-        <button type="button" ref={chooseRef} className={primaryBtnCls} disabled={uploading} onClick={() => fileRef.current?.click()}>
-          {uploading ? '올리는 중…' : failure ? '다른 PDF 선택' : 'PDF 선택'}
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button type="button" ref={chooseRef} className={primaryBtnCls} disabled={uploading || fetching} onClick={() => fileRef.current?.click()}>
+            {uploading ? '올리는 중…' : failure ? '다른 PDF 선택' : 'PDF 선택'}
+          </button>
+          {(paper.doi || paper.arxivId || paper.openalexId) && (
+            <button type="button" className="reader-button" disabled={uploading || fetching} onClick={() => void findPdf()}>
+              {fetching ? '확인 중…' : '공개 PDF 다시 찾기'}
+            </button>
+          )}
+        </div>
+        {fetchError && <p role="alert" className="text-danger">{fetchError}</p>}
         <input
           ref={fileRef}
           type="file"
