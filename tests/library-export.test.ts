@@ -93,18 +93,23 @@ it.each([
   expect(db.prepare('SELECT * FROM papers ORDER BY id').all()).toEqual(before);
 });
 
-it('exports folder names safely in Markdown and XLSX and keeps unfiled papers', async () => {
-  db.prepare('INSERT INTO folders(id,name,name_key,created_at,updated_at) VALUES(?,?,?,?,?)')
-    .run('f1', '=연구|폴더', '=연구|폴더', '2026-01-01', '2026-01-01');
-  db.prepare("UPDATE papers SET folder_id='f1' WHERE id='a'").run();
-  const markdown = await (await request({ format: 'md' })).text();
-  expect(markdown).toContain('폴더');
-  expect(markdown).toContain('=연구&#124;폴더');
-  expect(markdown).toContain('미분류');
+it('exports sorted folder names safely in a single row per paper and keeps unfiled papers', async () => {
+  const insertFolder = db.prepare('INSERT INTO folders(id,name,name_key,created_at,updated_at) VALUES(?,?,?,?,?)');
+  insertFolder.run('f1', 'B', 'b', '2026-01-01', '2026-01-01');
+  insertFolder.run('f2', '=연구|폴더', '=연구|폴더', '2026-01-01', '2026-01-01');
+  db.prepare('INSERT INTO paper_folders(paper_id,folder_id) VALUES (?,?), (?,?)').run('a', 'f1', 'a', 'f2');
+  const ids = ['a', 'b'];
+  const markdown = await (await request({ format: 'md', ids })).text();
+  const lines = markdown.split('\n').filter((line) => line.startsWith('|'));
+  expect(lines).toHaveLength(4);
+  expect(lines[0]).toMatch(/ \| 폴더 \|$/);
+  expect(lines[2]).toMatch(/^\| =evil.* \| =연구&#124;폴더; B \|$/);
+  expect(lines[3]).toMatch(/^\| \+SUM.* \| 미분류 \|$/);
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(await (await request({ format: 'xlsx', ids: ['a', 'b'] })).arrayBuffer());
+  await workbook.xlsx.load(await (await request({ format: 'xlsx', ids })).arrayBuffer());
   const sheet = workbook.getWorksheet('논문 목록')!;
-  expect(sheet.getCell('L2').value).toBe('=연구|폴더');
+  expect(sheet.rowCount).toBe(3);
+  expect(sheet.getCell('L2').value).toBe('=연구|폴더; B');
   expect(sheet.getCell('L2').type).toBe(ExcelJS.ValueType.String);
   expect(sheet.getCell('L3').value).toBe('미분류');
 });

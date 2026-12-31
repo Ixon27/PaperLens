@@ -1,10 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Link } from 'wouter';
 import {
   ArrowLeft,
-  CircleAlert,
   Check,
-  ChevronDown,
   Download,
   ChartScatter,
   FileText,
@@ -18,13 +16,13 @@ import {
   Pencil,
   Presentation,
   Quote,
-  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { FIELD_LABELS } from '../../shared/fields';
 import { api, ApiError } from '../api';
 import { ComparisonDialog, ComparisonReturnLink, ComparisonSourceNavigation } from '../components/ComparisonDialog';
 import { PresentationPanel } from '../panels/PresentationPanel';
+import { ReaderToolsMenu } from '../components/ReaderToolsMenu';
 import { SearchHighlightNavigation } from '../components/SearchHighlightNavigation';
 import { primaryBtnCls } from '../components/Dialog';
 import { ExportDialog } from '../components/ExportDialog';
@@ -65,7 +63,7 @@ const PANELS = [
   { id: 'lineage', label: '인용 계보', Icon: GitFork, Panel: LineagePanel },
   { id: 'citations', label: '인용·관련 논문', Icon: Quote, Panel: CitationsPanel },
 ] as const;
-const TOOLS = PANELS.filter((panel) => panel.id !== 'highlights' && panel.id !== 'analysis');
+const TOOLS = PANELS.filter((panel) => panel.id !== 'highlights' && panel.id !== 'overview');
 
 const RESULT_TOOLS: Partial<Record<TabId, ReaderResultTool>> = {
   analysis: 'analysis', mindmap: 'mindmap', quiz: 'quiz', presentation: 'presentation', lineage: 'lineage', citations: 'references',
@@ -74,35 +72,6 @@ const RESULT_PANELS: Record<Exclude<ReaderResultTool, 'translation' | 'import'>,
   analysis: 'analysis', addons: 'analysis', summary: 'overview', keywords: 'overview',
   mindmap: 'mindmap', quiz: 'quiz', presentation: 'presentation', lineage: 'lineage', references: 'citations',
 };
-const RESULT_LABELS: Record<ReaderResultTool, string> = {
-  import: 'PDF 추가', translation: '번역', analysis: '심층 분석', addons: '추가 분석',
-  summary: '요약', keywords: '핵심 용어', mindmap: '마인드맵', quiz: '퀴즈',
-  presentation: '발표 준비', lineage: '인용 계보', references: '인용·관련 논문',
-};
-
-function noticeLabel({ target, status }: BackgroundResultNotice) {
-  const result = target.kind === 'tool' ? RESULT_LABELS[target.tool] : target.kind === 'figure' ? '그림·표 설명' : '논문 비교';
-  return `${result} ${status === 'error' ? '실패' : '완료'}`;
-}
-
-function NoticeBadge({ group, notices, menuOpen, onOpen, onMore }: {
-  group: string;
-  notices: readonly BackgroundResultNotice[];
-  menuOpen: boolean;
-  onOpen(notice: BackgroundResultNotice): void;
-  onMore(): void;
-}) {
-  if (!notices.length) return null;
-  const multiple = notices.length > 1;
-  const failed = notices.some((notice) => notice.status === 'error');
-  const Icon = failed ? CircleAlert : Check;
-  const label = multiple ? `${group} 작업 결과 ${notices.length}개 보기` : `${noticeLabel(notices[0])}: 결과 보기`;
-  return <button type="button" className="reader-button reader-notice-badge" data-failed={failed || undefined}
-    aria-label={label} title={label} aria-expanded={multiple ? menuOpen : undefined}
-    aria-controls={multiple ? 'reader-tools-list' : undefined} onClick={() => multiple ? onMore() : onOpen(notices[0])}>
-    <Icon size={14} aria-hidden="true" />{multiple ? notices.length : failed ? '실패' : '완료'}
-  </button>;
-}
 
 /** Reading column share of the window, kept separately for with and without the translation pane. */
 const SPLIT_KEY = 'pr.split';
@@ -245,7 +214,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const [trSplit, setTrSplit] = useState(() => storedFraction(TR_SPLIT_KEY, 0.5, 0.3, 0.7));
   const notesButton = useRef<HTMLButtonElement>(null);
   const readingControls = useGlassRegion('controls');
-  const analysisButton = useRef<HTMLButtonElement>(null);
+  const overviewButton = useRef<HTMLButtonElement>(null);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLDivElement>(null);
   const pdfRef = useRef<HTMLDivElement | null>(null);
@@ -255,7 +224,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
 
   const importJob = useJob('import', { onFinish: () => void reloadPaper() });
   const notesOpen = panelVisible && tab === 'highlights';
-  const analysisOpen = panelVisible && tab === 'analysis';
+  const overviewOpen = panelVisible && tab === 'overview';
   const fullPanel = !compact && panelVisible && pdfMode === 'full-panel';
   const translationUnavailable = !paper.hasPdf ? 'PDF를 추가하면 번역을 볼 수 있습니다.' : noText ? SCAN_TEXT : null;
   const translationOpen = !translationUnavailable && showTranslation;
@@ -265,17 +234,6 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const panelLabel = PANELS.find((panel) => panel.id === tab)!.label;
   const meta = [authorShort(paper), paper.year, paper.journal, paper.field && FIELD_LABELS[paper.field]].filter(Boolean).join(' · ');
   const notices = useBackgroundNotices(paper.id);
-  const badgeNotices = useMemo(() => {
-    const translation: BackgroundResultNotice[] = [];
-    const analysis: BackgroundResultNotice[] = [];
-    const other: BackgroundResultNotice[] = [];
-    for (const notice of notices) {
-      if (notice.target.kind === 'tool' && notice.target.tool === 'translation') translation.push(notice);
-      else if (notice.target.kind === 'tool' && (notice.target.tool === 'analysis' || notice.target.tool === 'addons')) analysis.push(notice);
-      else other.push(notice);
-    }
-    return { translation, analysis, other };
-  }, [notices]);
   const modalOpen = metaOpen || exportOpen || comparison !== null;
   const resultTool = RESULT_TOOLS[tab];
   useBackgroundResultView({ kind: 'tool', tool: 'import' }, documentVisible && !modalOpen, paper.id);
@@ -335,7 +293,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
   const closePanel = () => {
     setPdfMode('split');
     setSidebarOpen(false);
-    (notesOpen ? notesButton : analysisOpen ? analysisButton : toolsButton).current?.focus({ preventScroll: true });
+    (notesOpen ? notesButton : overviewOpen ? overviewButton : toolsButton).current?.focus({ preventScroll: true });
   };
 
   const openDocumentAction = (action: () => void) => {
@@ -368,15 +326,6 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
     acknowledgeBackgroundNotice(notice);
   };
 
-  const noticeBadgeProps = {
-    menuOpen: toolsOpen,
-    onOpen: openNotice,
-    onMore: () => {
-      toolsButton.current?.focus({ preventScroll: true });
-      setToolsOpen(true);
-    },
-  };
-
   return (
     <div className="reader-workspace">
       <SearchHighlightNavigation />
@@ -397,24 +346,18 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
                 <FileText size={16} aria-hidden="true" />원문 보기
               </button>
             )}
-            <div className="reader-badged-tool">
-              <button className="reader-button" aria-pressed={translationVisible} aria-controls="reader-translation"
-                aria-disabled={!!translationUnavailable || undefined} aria-describedby={translationUnavailable ? 'reader-translation-reason' : undefined}
-                onClick={() => {
-                  if (translationUnavailable || (compact && translationVisible)) return;
-                  if (!compact && !translationVisible) setPdfMode('split');
-                  setShowTranslation(!translationVisible);
-                }}>
-                <Languages size={16} aria-hidden="true" />번역문 보기
-              </button>
-              <NoticeBadge group="번역" notices={badgeNotices.translation} {...noticeBadgeProps} />
-            </div>
-            <div className="reader-badged-tool">
-              <button ref={analysisButton} className="reader-button" aria-expanded={analysisOpen} aria-controls="reader-panels" onClick={() => openPanel('analysis')}>
-                <FileSearch size={16} aria-hidden="true" />심층 분석
-              </button>
-              <NoticeBadge group="심층 분석" notices={badgeNotices.analysis} {...noticeBadgeProps} />
-            </div>
+            <button className="reader-button" aria-pressed={translationVisible} aria-controls="reader-translation"
+              aria-disabled={!!translationUnavailable || undefined} aria-describedby={translationUnavailable ? 'reader-translation-reason' : undefined}
+              onClick={() => {
+                if (translationUnavailable || (compact && translationVisible)) return;
+                if (!compact && !translationVisible) setPdfMode('split');
+                setShowTranslation(!translationVisible);
+              }}>
+              <Languages size={16} aria-hidden="true" />번역문 보기
+            </button>
+            <button ref={overviewButton} className="reader-button" aria-expanded={overviewOpen} aria-controls="reader-panels" onClick={() => openPanel('overview')}>
+              <MessagesSquare size={16} aria-hidden="true" />요약·토론
+            </button>
             <button ref={notesButton} className="reader-button" aria-label="하이라이트·메모" aria-expanded={notesOpen} aria-controls="reader-notes" onClick={() => notesOpen ? closePanel() : openPanel('highlights')}>
               <Highlighter size={16} aria-hidden="true" />메모
             </button>
@@ -433,27 +376,7 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
               setToolsOpen(false);
             }}
           >
-            <div className="reader-badged-tool">
-              <button ref={toolsButton} className="reader-button" aria-expanded={toolsOpen} aria-controls="reader-tools-list" onClick={() => setToolsOpen((open) => !open)}>
-                <SlidersHorizontal size={16} aria-hidden="true" />더 보기<ChevronDown className="reader-tool-chevron" size={14} aria-hidden="true" />
-              </button>
-              <NoticeBadge group="읽기 도구" notices={badgeNotices.other} {...noticeBadgeProps} />
-            </div>
-            <div id="reader-tools-list" className="reader-tools-list" hidden={!toolsOpen}>
-              {(badgeNotices.analysis.length > 1 || badgeNotices.other.length > 1) && (
-                <div className="reader-tool-group" role="group" aria-label="이 논문의 작업 결과">
-                  <p>이 논문의 작업 결과</p>
-                  {notices.map((notice) => {
-                    if (notice.target.kind === 'tool' && notice.target.tool === 'translation') return null;
-                    const analysis = notice.target.kind === 'tool' && (notice.target.tool === 'analysis' || notice.target.tool === 'addons');
-                    if ((analysis ? badgeNotices.analysis : badgeNotices.other).length < 2) return null;
-                    const Icon = notice.status === 'error' ? CircleAlert : Check;
-                    return <button key={notice.jobId} onClick={() => openNotice(notice)}>
-                      <Icon size={15} aria-hidden="true" />{noticeLabel(notice)}: 결과 보기
-                    </button>;
-                  })}
-                </div>
-              )}
+            <ReaderToolsMenu notices={notices} open={toolsOpen} buttonRef={toolsButton} onToggle={() => setToolsOpen((open) => !open)} onOpen={openNotice}>
               <div className="reader-tool-group" role="group" aria-label="읽기 도구">
                 <p>읽기 도구</p>
                 {TOOLS.map(({ id, label, Icon }) => (
@@ -468,13 +391,10 @@ function WorkspaceInner({ libraryHref, reloadError }: { libraryHref: string; rel
                 <button onClick={() => openDocumentAction(() => setMetaOpen(true))}><Pencil size={16} aria-hidden="true" />정보 수정</button>
                 <button onClick={() => openDocumentAction(() => setExportOpen(true))}><Download size={16} aria-hidden="true" />Obsidian 노트로 내보내기</button>
               </div>
-            </div>
+            </ReaderToolsMenu>
           </div>
         </div>
         {translationUnavailable && <p id="reader-translation-reason" className="reader-translation-reason">{translationUnavailable}</p>}
-        <span className="sr-only" role="status" aria-atomic="false" aria-relevant="additions">
-          {notices.map((notice) => <span key={notice.jobId}>{noticeLabel(notice)}. </span>)}
-        </span>
       </header>
       {reloadError && (
         <p className="border-b border-line px-4 py-2 text-danger" role="alert">

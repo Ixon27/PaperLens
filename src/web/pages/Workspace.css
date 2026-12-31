@@ -29,7 +29,6 @@
   background: var(--pr-sunken);
 }
 
-.reader-badged-tool { display: inline-flex; align-items: center; gap: 2px; }
 .reader-header[data-feedback] { row-gap: 4px; }
 .reader-translation-reason { grid-column: 1 / -1; margin: 0; color: var(--pr-fg-muted); font-size: 12px; text-wrap: pretty; }
 
@@ -60,27 +59,19 @@
 
 .reader-button:disabled { opacity: .5; }
 .reader-button:hover:not(:disabled), .reader-button[aria-expanded='true'] { background: var(--pr-hover); color: var(--pr-fg); }
-.reader-mode-strip .reader-button:not(.reader-notice-badge) { padding-inline: 11px; border-radius: 18px; color: var(--pr-fg); }
-.reader-mode-strip .reader-button:not(.reader-notice-badge):is([aria-expanded='true'], [aria-pressed='true']) {
+.reader-mode-strip .reader-button { padding-inline: 11px; border-radius: 18px; color: var(--pr-fg); }
+.reader-mode-strip .reader-button:is([aria-expanded='true'], [aria-pressed='true']) {
   background: var(--pr-accent-soft);
   color: var(--pr-accent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pr-accent) 32%, transparent);
   font-weight: 600;
 }
-.reader-mode-strip .reader-button:focus-visible, .reader-button.reader-notice-badge:focus-visible { outline: 2px solid var(--pr-focus); outline-offset: -2px; }
+.reader-mode-strip .reader-button:focus-visible, .reader-tools > .reader-button:focus-visible { outline: 2px solid var(--pr-focus); outline-offset: -2px; }
 .reader-icon-button { min-width: 32px; padding: 0; }
 .reader-tools { position: relative; }
 .reader-tools button[aria-expanded='true'] .reader-tool-chevron { transform: rotate(180deg); }
-.reader-button.reader-notice-badge {
-  gap: 3px;
-  padding-inline: 5px;
-  border: 1px solid var(--pr-line-strong);
-  border-radius: 12px;
-  background: var(--pr-surface);
-  color: var(--pr-accent);
-  font-size: 12px;
-}
-.reader-button.reader-notice-badge[data-failed] { color: var(--pr-danger); }
+.reader-results { display: inline-flex; align-items: center; gap: 3px; color: var(--pr-accent); font-size: 12px; }
+.reader-results[data-failed] { color: var(--pr-danger); }
 
 .reader-tools-list {
   position: absolute;
@@ -224,7 +215,7 @@
 }
 .reader-header[data-compact] .reader-actions { position: relative; flex-wrap: wrap; gap: 4px; }
 .reader-header[data-compact] .reader-tools { position: static; margin-inline-start: auto; }
-.reader-header[data-compact] .reader-mode-strip .reader-button:not(.reader-notice-badge) { padding-inline: 8px; }
+.reader-header[data-compact] .reader-mode-strip .reader-button { padding-inline: 8px; }
 
 @media (max-width: 38rem) {
   .reader-mode-strip { flex-wrap: wrap; }

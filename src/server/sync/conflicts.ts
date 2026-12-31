@@ -25,7 +25,10 @@ export function conflictPage(before: number | null): SyncConflictPage {
           WHEN 'term' THEN json_extract(c.data, '$.term')
           WHEN 'message' THEN (SELECT title FROM threads WHERE id = json_extract(c.data, '$.thread_id'))
           WHEN 'highlight' THEN coalesce(nullif(json_extract(c.data, '$.text'), ''), json_extract(c.data, '$.note'))
-          WHEN 'folder_assignment' THEN (SELECT name FROM folders WHERE id = json_extract(c.data, '$.folder_id'))
+          WHEN 'folder_assignment' THEN CASE WHEN json_type(c.data, '$.folder_ids') = 'array' THEN (
+            SELECT group_concat(f.name, '; ' ORDER BY member.key)
+            FROM json_each(c.data, '$.folder_ids') member JOIN folders f ON f.id = member.value
+          ) ELSE (SELECT name FROM folders WHERE id = json_extract(c.data, '$.folder_id')) END
         END
       END, 1, 100) AS itemName,
       c.at, c.data IS NOT NULL AS hasContent

@@ -95,16 +95,27 @@ export function migratePaperFields(d: DatabaseSync): void {
 
 migratePaperFields(db);
 
-/** Add flat folders without rebuilding papers or changing any existing paper metadata. */
+/** Retire the legacy column in the same transaction so removed memberships cannot reappear on restart. */
 export function migratePaperFolders(d: DatabaseSync): void {
-  d.exec(`CREATE TABLE IF NOT EXISTS folders(
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
-  const columns = d.prepare('PRAGMA table_info(papers)').all() as { name: string }[];
-  if (!columns.some((column) => column.name === 'folder_id')) {
-    d.exec('ALTER TABLE papers ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL');
-  }
-  d.exec('CREATE INDEX IF NOT EXISTS papers_folder ON papers(folder_id)');
+  tx(() => {
+    d.exec(`
+      CREATE TABLE IF NOT EXISTS folders(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_folders(
+        paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+        folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        PRIMARY KEY(paper_id,folder_id));
+      CREATE INDEX IF NOT EXISTS paper_folders_folder ON paper_folders(folder_id);
+    `);
+    if (d.prepare('PRAGMA table_info(papers)').all().some((column) => column.name === 'folder_id')) {
+      d.exec(`
+        INSERT OR IGNORE INTO paper_folders SELECT id,folder_id FROM papers WHERE folder_id IS NOT NULL;
+        DROP INDEX IF EXISTS papers_folder;
+        ALTER TABLE papers DROP COLUMN folder_id;
+      `);
+    }
+  }, d);
 }
 
 migratePaperFolders(db);
@@ -116,14 +127,14 @@ db.prepare(`UPDATE jobs SET status='error', error='서버 재시작으로 중단
 export const now = () => new Date().toISOString();
 
 /** Run fn inside BEGIN/COMMIT, rolling back on throw. */
-export function tx<T>(fn: () => T): T {
-  db.exec('BEGIN');
+export function tx<T>(fn: () => T, d: DatabaseSync = db): T {
+  d.exec('BEGIN');
   try {
     const out = fn();
-    db.exec('COMMIT');
+    d.exec('COMMIT');
     return out;
   } catch (e) {
-    db.exec('ROLLBACK');
+    d.exec('ROLLBACK');
     throw e;
   }
 }
@@ -155,7 +166,6 @@ export interface PaperRow {
   last_read_page: number;
   starred: number;
   read_status: 'unread' | 'reading' | 'read';
-  folder_id: string | null;
 }
 
 export interface BlockRow {

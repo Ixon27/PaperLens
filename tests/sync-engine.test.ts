@@ -73,12 +73,16 @@ function addLocalPaper(id: string) {
 
 let transport: MemoryTransport;
 
+function clearDeviceLibrary() {
+  db.exec('DELETE FROM papers; DELETE FROM folders; DELETE FROM sync_rows; DELETE FROM sync_files; DELETE FROM sync_published; DELETE FROM sync_alias; DELETE FROM sync_conflicts; DELETE FROM sync_meta');
+}
+
 afterAll(() => rmSync(PATHS.files, { recursive: true, force: true }));
 afterEach(() => vi.unstubAllEnvs());
 
 beforeEach(() => {
   vi.stubEnv('PAPER_READER_DESKTOP', '1');
-  db.exec('DELETE FROM papers; DELETE FROM folders; DELETE FROM sync_rows; DELETE FROM sync_files; DELETE FROM sync_published; DELETE FROM sync_alias; DELETE FROM sync_conflicts; DELETE FROM sync_meta');
+  clearDeviceLibrary();
   transport = new MemoryTransport();
   vi.mocked(extractBlocks).mockReset().mockResolvedValue(extraction());
 });
@@ -247,6 +251,13 @@ describe('folder sync', () => {
       .run(id, name, name.trim().toLowerCase(), '2025-01-01', '2025-01-02');
   };
   const remoteFolders = (rows: BundleRow[]) => transport.put(`pl1/dev/${OTHER}/folders.json`, bundleOf('', rows));
+  const remotePaper = (id: string, rows: BundleRow[]) => transport.put(`pl1/dev/${OTHER}/paper/${id}.json`, bundleOf(id, rows));
+  const addMembership = (paperId: string, folderId: string) => db.prepare('INSERT INTO paper_folders(paper_id,folder_id) VALUES(?,?)').run(paperId, folderId);
+  const memberships = (paperId: string) => db.prepare('SELECT folder_id FROM paper_folders WHERE paper_id=? ORDER BY folder_id').all(paperId).map((r) => r.folder_id);
+  const publishedAssignment = (id: string) => {
+    const bundle = JSON.parse(transport.get(`pl1/dev/${deviceId()}/paper/${id}.json`)!.toString()) as Bundle;
+    return bundle.rows.find((r) => r[0] === 'folder_assignment')!;
+  };
 
   it('publishes empty folders independently, renames them and retains deletion tombstones', async () => {
     insertFolder('f1', '연구');
@@ -268,99 +279,219 @@ describe('folder sync', () => {
     expect(bundle.rows[0][5]).toBeNull();
   });
 
-  it('merges folder entities before assignments regardless of remote listing order', async () => {
-    transport.put(`pl1/dev/${OTHER}/paper/r1.json`, bundleOf('r1', [
+  it('merges folder entities before legacy single assignments regardless of remote listing order', async () => {
+    remotePaper('r1', [
       ['paper', '_', v(1000), null, 0, paperData('Filed paper', null)],
       ['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1' }],
-    ]));
+    ]);
     remoteFolders([['folder', 'f1', v(999), null, 0, folderData('연구')]]);
     expect((await syncOnce(transport)).pending).toBe(0);
-    expect(getPaper('r1')).toMatchObject({ folder_id: 'f1' });
+    expect(memberships('r1')).toEqual(['f1']);
     expect(db.prepare("SELECT name FROM folders WHERE id='f1'").get()).toEqual({ name: '연구' });
-    expect(state('r1', 'folder_assignment', '_')?.version).toBe(v(1001));
+    expect(publishedAssignment('r1')).toEqual(['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1' }]);
+    expect((await syncOnce(transport)).published).toBe(0);
   });
 
-  it('defers an assignment with its paper until its folder arrives without creating a winning empty assignment', async () => {
-    transport.put(`pl1/dev/${OTHER}/paper/r1.json`, bundleOf('r1', [
+  it('round-trips two memberships in a single assignment row with a sorted legacy representative', async () => {
+    insertFolder('f1', '연구');
+    insertFolder('f2', '기획');
+    db.prepare('INSERT INTO papers(id,title,created_at,updated_at) VALUES(?,?,?,?)').run('p1', 'Local p1', '2025-01-01', '2025-01-01');
+    addMembership('p1', 'f2');
+    addMembership('p1', 'f1');
+    await syncOnce(transport);
+    const sent = publishedAssignment('p1');
+    expect(sent[5]).toEqual({ folder_id: 'f1', folder_ids: ['f1', 'f2'] });
+
+    clearDeviceLibrary();
+    expect((await syncOnce(transport)).pending).toBe(0);
+    expect(getPaper('p1')?.title).toBe('Local p1');
+    expect(memberships('p1')).toEqual(['f1', 'f2']);
+    expect(publishedAssignment('p1')).toEqual(sent);
+    expect((await syncOnce(transport)).published).toBe(0);
+  });
+
+  it('defers the whole paper while even one membership target is unknown, then retries', async () => {
+    remotePaper('r1', [
       ['paper', '_', v(1000), null, 0, paperData('Filed paper', null)],
-      ['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1' }],
-    ]));
+      ['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1', folder_ids: ['f1', 'f2'] }],
+    ]);
+    remoteFolders([['folder', 'f1', v(999), null, 0, folderData('첫 폴더')]]);
     expect((await syncOnce(transport)).pending).toBe(1);
     expect(getPaper('r1')).toBeUndefined();
     expect(state('r1', 'folder_assignment', '_')).toBeUndefined();
-    remoteFolders([['folder', 'f1', v(999), null, 0, folderData('나중 폴더')]]);
+    remoteFolders([['folder', 'f2', v(1002), null, 0, folderData('나중 폴더')]]);
     expect((await syncOnce(transport)).pending).toBe(0);
-    expect(getPaper('r1')).toMatchObject({ folder_id: 'f1' });
+    expect(getPaper('r1')?.title).toBe('Filed paper');
+    expect(memberships('r1')).toEqual(['f1', 'f2']);
     expect(state('r1', 'folder_assignment', '_')?.version).toBe(v(1001));
+    expect((await syncOnce(transport)).published).toBe(0);
   });
 
-  it('accepts old snapshots without removing an existing assignment and keeps assignment separate from metadata conflicts', async () => {
+  it('keeps existing memberships for old snapshots without an assignment, but clears them for explicit null', async () => {
     insertFolder('f1', '연구');
+    insertFolder('f2', '기획');
     addLocalPaper('p1');
-    db.prepare("UPDATE papers SET folder_id='f1' WHERE id='p1'").run();
+    addMembership('p1', 'f1');
+    addMembership('p1', 'f2');
     await syncOnce(transport);
     const assignmentVersion = state('p1', 'folder_assignment', '_')!.version;
-    transport.put(`pl1/dev/${OTHER}/paper/p1.json`, bundleOf('p1', [
+    remotePaper('p1', [
       ['paper', '_', later(), null, 0, paperData('Old snapshot metadata', null)],
-    ]));
+    ]);
     await syncOnce(transport);
-    expect(getPaper('p1')).toMatchObject({ title: 'Old snapshot metadata', folder_id: 'f1' });
+    expect(getPaper('p1')?.title).toBe('Old snapshot metadata');
+    expect(memberships('p1')).toEqual(['f1', 'f2']);
     expect(state('p1', 'folder_assignment', '_')!.version).toBe(assignmentVersion);
-    transport.put(`pl1/dev/${OTHER}/paper/p1.json`, bundleOf('p1', [
-      ['folder_assignment', '_', v(Date.now() + 120_000), assignmentVersion, 0, { folder_id: null }],
-    ]));
+
+    const unfiled: BundleRow = ['folder_assignment', '_', v(Date.now() + 120_000), assignmentVersion, 0, { folder_id: null }];
+    remotePaper('p1', [unfiled]);
     await syncOnce(transport);
-    expect(getPaper('p1')).toMatchObject({ title: 'Old snapshot metadata', folder_id: null });
+    expect(getPaper('p1')?.title).toBe('Old snapshot metadata');
+    expect(memberships('p1')).toEqual([]);
+    expect(publishedAssignment('p1')).toEqual(unfiled);
+    expect((await syncOnce(transport)).published).toBe(0);
   });
 
-  it('applies rename and delete while retaining papers, and never resurrects a deleted folder from a stale assignment', async () => {
+  it('touches members when deleting a folder and drops only the tombstoned targets of incoming assignments', async () => {
     insertFolder('f1', '연구');
+    insertFolder('f2', '기획');
     addLocalPaper('p1');
-    db.prepare("UPDATE papers SET folder_id='f1' WHERE id='p1'").run();
+    addMembership('p1', 'f1');
+    addMembership('p1', 'f2');
     await syncOnce(transport);
     remoteFolders([['folder', 'f1', later(), null, 0, folderData('이름 변경')]]);
     await syncOnce(transport);
     expect(db.prepare("SELECT name FROM folders WHERE id='f1'").get()).toEqual({ name: '이름 변경' });
-    expect(getPaper('p1')?.folder_id).toBe('f1');
+    expect(memberships('p1')).toEqual(['f1', 'f2']);
+    const before = getPaper('p1')!.updated_at;
+
     remoteFolders([['folder', 'f1', v(Date.now() + 120_000), null, 1, null]]);
-    await syncOnce(transport);
-    expect(getPaper('p1')).toMatchObject({ folder_id: null });
-    expect(state('', 'folder', 'f1')?.deleted).toBe(1);
-    transport.put(`pl1/dev/${OTHER}/paper/r1.json`, bundleOf('r1', [
+    remotePaper('r1', [
       ['paper', '_', v(1000), null, 0, paperData('Stale filed paper', null)],
-      ['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1' }],
-    ]));
+      ['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f1', folder_ids: ['f1', 'f2'] }],
+    ]);
     expect((await syncOnce(transport)).pending).toBe(0);
-    expect(getPaper('r1')).toMatchObject({ folder_id: null });
+    expect(getPaper('p1')?.updated_at).not.toBe(before);
+    expect(memberships('p1')).toEqual(['f2']);
+    expect(memberships('r1')).toEqual(['f2']);
+    expect(publishedAssignment('r1')).toEqual(['folder_assignment', '_', v(1001), null, 0, { folder_id: 'f2' }]);
+    expect(state('', 'folder', 'f1')?.deleted).toBe(1);
     expect(db.prepare("SELECT 1 FROM folders WHERE id='f1'").get()).toBeUndefined();
+    expect((await syncOnce(transport)).published).toBe(0);
   });
 
   it('publishes local folder deletion and explicit unfiling without deleting paper content', async () => {
     insertFolder('f1', '연구');
     addLocalPaper('p1');
-    db.prepare("UPDATE papers SET folder_id='f1' WHERE id='p1'").run();
+    addMembership('p1', 'f1');
     await syncOnce(transport);
     db.prepare("DELETE FROM folders WHERE id='f1'").run();
     await syncOnce(transport);
-    const bundle = JSON.parse(transport.get(`pl1/dev/${deviceId()}/paper/p1.json`)!.toString()) as Bundle;
-    expect(bundle.rows.find((r) => r[0] === 'folder_assignment')?.[5]).toEqual({ folder_id: null });
-    expect(bundle.rows.find((r) => r[0] === 'paper')?.[4]).toBe(0);
+    expect(publishedAssignment('p1')[5]).toEqual({ folder_id: null });
     expect(getPaper('p1')).toBeDefined();
     expect(db.prepare("SELECT content FROM artifacts WHERE paper_id='p1' AND kind='summary'").get()).toEqual({ content: '요약' });
+  });
+
+  it('keeps a remote assignment tombstone until a membership is added, without deleting the paper', async () => {
+    insertFolder('f1', '연구');
+    insertFolder('f2', '기획');
+    addLocalPaper('p1');
+    addMembership('p1', 'f1');
+    addMembership('p1', 'f2');
+    await syncOnce(transport);
+    const cleared: BundleRow = ['folder_assignment', '_', later(), publishedAssignment('p1')[2], 1, null];
+    remotePaper('p1', [cleared]);
+    await syncOnce(transport);
+    expect(memberships('p1')).toEqual([]);
+    expect(getPaper('p1')?.title).toBe('Local p1');
+    expect(db.prepare("SELECT content FROM artifacts WHERE paper_id='p1' AND kind='summary'").get()).toEqual({ content: '요약' });
+    expect(publishedAssignment('p1')).toEqual(cleared);
+    expect((await syncOnce(transport)).published).toBe(0);
+
+    addMembership('p1', 'f2');
+    await syncOnce(transport);
+    expect(publishedAssignment('p1').slice(3)).toEqual([cleared[2], 0, { folder_id: 'f2' }]);
+  });
+
+  it('rejects malformed assignments without applying or deferring the containing paper', async () => {
+    insertFolder('f1', '연구');
+    await syncOnce(transport);
+    const invalid = [
+      {},
+      { folder_id: '' },
+      { folder_id: 1 },
+      { folder_id: 'f1', folder_ids: null },
+      { folder_id: 'f1', folder_ids: 'f1' },
+      { folder_id: 'f1', folder_ids: [] },
+      { folder_id: 'f1', folder_ids: ['f1', 'f1'] },
+      { folder_id: 'f1', folder_ids: ['f1', ' '] },
+      { folder_id: 'f1', folder_ids: ['f1', 1] },
+    ];
+    const rows: BundleRow[] = invalid.map((data) => ['folder_assignment', '_', v(1001), null, 0, data]);
+    rows.push(['folder_assignment', 'alias', v(1001), null, 0, { folder_id: 'f1' }]);
+    rows.push(['folder_assignment', 'alias', v(1001), null, 1, null]);
+    rows.forEach((row, i) => remotePaper(`invalid-${i}`, [
+      ['paper', '_', v(1000), null, 0, paperData('Invalid assignment', null)],
+      row,
+    ]));
+    expect(await syncOnce(transport)).toMatchObject({ applied: 0, pending: 0, published: 0 });
+    expect(db.prepare('SELECT id FROM papers').all()).toEqual([]);
+  });
+
+  it('archives overwritten memberships by name, but does not conflict or touch the paper for the same set', async () => {
+    insertFolder('f1', '연구');
+    insertFolder('f2', '기획');
+    insertFolder('f3', '실험');
+    addLocalPaper('p1');
+    addMembership('p1', 'f1');
+    addMembership('p1', 'f2');
+    await syncOnce(transport);
+    const before = getPaper('p1')!.updated_at;
+    const same = later();
+    remotePaper('p1', [
+      ['folder_assignment', '_', same, null, 0, { folder_id: 'f2', folder_ids: ['f2', 'f1'] }],
+    ]);
+    await syncOnce(transport);
+    expect(getPaper('p1')!.updated_at).toBe(before);
+    expect(state('p1', 'folder_assignment', '_')?.version).toBe(same);
+    expect(db.prepare('SELECT id FROM sync_conflicts').all()).toEqual([]);
+
+    addMembership('p1', 'f3');
+    await syncOnce(transport);
+    const winner = v(Date.now() + 120_000);
+    remotePaper('p1', [
+      ['folder_assignment', '_', winner, same, 0, { folder_id: 'f1' }],
+    ]);
+    await syncOnce(transport);
+    expect(memberships('p1')).toEqual(['f1']);
+    expect(state('p1', 'folder_assignment', '_')?.version).toBe(winner);
+
+    // A later concurrent change with a legacy single-membership loser still has a name.
+    remotePaper('p1', [
+      ['folder_assignment', '_', v(Date.now() + 180_000), null, 0, { folder_id: 'f2' }],
+    ]);
+    await syncOnce(transport);
+    const { items } = await (await app.request(archive)).json() as SyncConflictPage;
+    expect(items.map(({ itemName }) => itemName)).toEqual(['연구', '연구; 기획; 실험']);
+    expect(items[1]).toMatchObject({ paperId: 'p1', entity: 'folder_assignment', key: '_' });
+    const { text } = await (await app.request(`${archive}/${items[1].id}`)).json() as SyncConflictContent;
+    expect(JSON.parse(text!)).toEqual({ folder_id: 'f1', folder_ids: ['f1', 'f2', 'f3'] });
+    expect(memberships('p1')).toEqual(['f2']);
+    expect((await syncOnce(transport)).published).toBe(0);
   });
 
   it('preserves independently created case-insensitive duplicate folders and both assignments', async () => {
     insertFolder('z-local', 'Research');
     addLocalPaper('p1');
-    db.prepare("UPDATE papers SET folder_id='z-local' WHERE id='p1'").run();
+    addMembership('p1', 'z-local');
     remoteFolders([['folder', 'a-remote', v(1000), null, 0, folderData('research')]]);
-    transport.put(`pl1/dev/${OTHER}/paper/r1.json`, bundleOf('r1', [
+    remotePaper('r1', [
       ['paper', '_', v(1001), null, 0, paperData('Remote research', null)],
       ['folder_assignment', '_', v(1002), null, 0, { folder_id: 'a-remote' }],
-    ]));
+    ]);
     await syncOnce(transport);
-    expect(getPaper('p1')?.folder_id).toBe('z-local');
-    expect(getPaper('r1')?.folder_id).toBe('a-remote');
+    expect(memberships('p1')).toEqual(['z-local']);
+    expect(memberships('r1')).toEqual(['a-remote']);
     const folders = db.prepare('SELECT name, name_key FROM folders ORDER BY id').all();
     expect(folders).toHaveLength(2);
     expect(folders[0].name).toBe('research');

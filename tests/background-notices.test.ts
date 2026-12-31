@@ -34,6 +34,20 @@ function pausedJob(kind: JobKind, paperId: string | null, key?: string) {
 }
 
 describe('per-paper completion notices', () => {
+  it('keeps the other completed result when one of two notices is opened', async () => {
+    const store = createBackgroundNotices(observeServerJob, () => true);
+    const jobs = (['keywords', 'summary'] as const).map((tool) => {
+      const job = pausedJob(tool, 'atlas');
+      store.track({ jobId: job.jobId, paperIds: ['atlas'], target: { kind: 'tool', tool } });
+      job.complete();
+      return job;
+    });
+    await Promise.all(jobs.map((job) => job.ended));
+    const notices = store.forPaper('atlas');
+    expect(notices).toHaveLength(2);
+    store.acknowledge(notices.find(({ jobId }) => jobId === jobs[1].jobId)!);
+    expect(store.forPaper('atlas')).toMatchObject([{ jobId: jobs[0].jobId, target: { tool: 'keywords' } }]);
+  });
   it('returns an inactive figure failure to the exact paper, job and caption after its UI detaches', async () => {
     const store = createBackgroundNotices(observeServerJob, () => true);
     const job = pausedJob('figure', 'atlas', figure.anchor);

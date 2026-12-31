@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type MutableRefObject } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
 import {
   ArrowLeft,
   BookOpen,
+  ChevronRight,
   Download,
   Ellipsis,
   FileText,
@@ -25,6 +26,7 @@ import { api, ApiError } from '../api';
 import { btnCls, Dialog, Field, inputCls, primaryBtnCls } from '../components/Dialog';
 import { SETTINGS_SHORTCUT } from '../labels';
 import { JobBar } from '../components/JobBar';
+import { MetadataDialog } from '../components/MetadataDialog';
 import { useToast } from '../components/Toast';
 import { ComparisonDialog } from '../components/ComparisonDialog';
 import { useGlassRegion } from '../state/glass';
@@ -33,9 +35,8 @@ import type { FolderDto, PaperDto, SyncStatusDto } from '../types';
 import { LibraryReader } from './LibraryReader';
 import './Library.css';
 
-type ImportFolder = Pick<FolderDto, 'id' | 'name'> | null;
-type ImportMove = { title: string; from: ImportFolder; to: ImportFolder; undoToken: string };
-type ImportResult = { paperId: string; folderId: string | null; duplicate?: boolean; move?: ImportMove };
+type ImportAddition = { title: string; folder: Pick<FolderDto, 'id' | 'name'>; undoToken: string };
+type ImportResult = { paperId: string; folderIds: string[]; duplicate?: boolean; addition?: ImportAddition };
 type UploadResult = { name: string } & (ImportResult | { error: string; retryable: boolean });
 
 type FieldFilter = 'all' | 'unconfirmed' | FieldId;
@@ -43,14 +44,14 @@ type ReadingFilter = 'all' | 'starred' | PaperDto['readStatus'];
 export type LibraryView = { q: string; filter: FieldFilter; reading: ReadingFilter; paperId?: string };
 type LibraryData = { papers: PaperDto[]; folders: FolderDto[] };
 type SearchResult = { query: string } & ({ papers: PaperDto[] } | { error: string });
-type ImportContext = { folder: string; destination: string | null | undefined; field: FieldId | null };
+type ImportContext = { folder: string; destination?: string; destinationName: string; field: FieldId | null };
 type ImportFailure = { message: string; file?: File };
 type ImportFeedback = {
   kind: 'link' | 'pdf';
   context: ImportContext;
   note?: string;
   failures: ImportFailure[];
-  moves?: ImportMove[];
+  additions?: ImportAddition[];
   linkPaperId?: string;
 };
 type Sort = 'recent' | 'added' | 'title';
@@ -70,6 +71,30 @@ const READ_STATUSES: Record<PaperDto['readStatus'], string> = {
 const SEARCH_SOURCES = { title: '제목', authors: '저자', body: '본문', highlight: '하이라이트', note: '메모' };
 const readingLabel = (value: Exclude<ReadingFilter, 'all'>) => value === 'starred' ? '별표' : READ_STATUSES[value];
 const readHref = (id: string) => `/paper/${id}?view=read`;
+
+const FIELD_FOLDERS = [
+  ...FIELDS.map((field) => ({ id: fieldFolderId(field), name: FIELD_LABELS[field] })),
+  { id: fieldFolderId(null), name: '분야 미정' },
+];
+
+function libraryField(p: Pick<PaperDto, 'field' | 'fieldSuggested'>): FieldId | null {
+  return p.field ?? p.fieldSuggested;
+}
+
+function fieldFolderId(field: FieldId | null) {
+  return `field:${field ?? 'unknown'}`;
+}
+
+function fieldLabel(p: PaperDto) {
+  const field = libraryField(p);
+  return field ? `${p.field ? '' : '추천: '}${FIELD_LABELS[field]}` : '분야 미정';
+}
+
+export function matchesFolder(p: PaperDto, folder: string): boolean {
+  if (folder === 'all') return true;
+  if (folder.startsWith('field:')) return folder === fieldFolderId(libraryField(p));
+  return folder === 'unfiled' ? !p.folderIds.length : p.folderIds.includes(folder);
+}
 
 export function authorShort(p: Pick<PaperDto, 'authors'>): string {
   if (!p.authors.length) return '';
@@ -142,6 +167,14 @@ function collapseOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
   event.currentTarget.querySelector('summary')?.focus();
 }
 
+const COMPACT_LIBRARY = '(max-width: 740px)';
+const isCompactLibrary = () => window.matchMedia(COMPACT_LIBRARY).matches;
+function subscribeCompactLibrary(onChange: () => void) {
+  const media = window.matchMedia(COMPACT_LIBRARY);
+  media.addEventListener('change', onChange);
+  return () => media.removeEventListener('change', onChange);
+}
+
 export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSidebar }: {
   sidebarOpen: boolean;
   viewState: MutableRefObject<LibraryView>;
@@ -166,8 +199,11 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const [retrying, setRetrying] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
   const [view, setView] = useState(viewState.current);
-  const { q, filter, reading } = view;
-  const [compactPreview, setCompactPreview] = useState(false);
+  const { q, reading } = view;
+  const fieldFolder = FIELD_FOLDERS.find((item) => item.id === folder);
+  const filter = fieldFolder ? 'all' : view.filter;
+  const compact = useSyncExternalStore(subscribeCompactLibrary, isCompactLibrary);
+  const [disclosure, setDisclosure] = useState<'auto' | 'open' | 'closed'>('auto');
   useLayoutEffect(() => { viewState.current = view; }, [view, viewState]);
   const [sort, setSort] = useState<Sort>(() => {
     const stored = localStorage.getItem(SORT_KEY);
@@ -178,7 +214,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const [exportOpen, setExportOpen] = useState(false);
   const [comparisonIds, setComparisonIds] = useState<string[] | null>(null);
   const [folderEditor, setFolderEditor] = useState<FolderDto | 'new' | null>(null);
-  const [moveIds, setMoveIds] = useState<string[] | null>(null);
+  const [editingPaper, setEditingPaper] = useState<PaperDto | null>(null);
+  const [managing, setManaging] = useState<{ papers: PaperDto[]; hiddenCount: number } | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [input, setInput] = useState('');
   const [importField, setImportField] = useState<FieldId | 'auto'>(() => {
@@ -210,14 +247,14 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const queryRef = useRef(query);
   queryRef.current = query;
   const folders = data?.folders ?? [];
-  const currentFolder = folders.find((item) => item.id === folder);
-  const needsFolder = folder !== 'all' && folder !== 'unfiled' && !currentFolder;
-  const destination = folder === 'unfiled' ? null : currentFolder?.id;
-  const destinationName = currentFolder?.name ?? '미분류';
+  const currentFolder = folder.startsWith('field:') ? undefined : folders.find((item) => item.id === folder);
+  const needsFolder = folder !== 'all' && folder !== 'unfiled' && !fieldFolder && !currentFolder;
+  const destination = currentFolder?.id;
+  const destinationName = currentFolder ? `내 폴더에 추가: ${currentFolder.name}` : '내 폴더 미지정 · 기존 논문의 소속 유지';
   const importFieldLabel = importField === 'auto' ? '나중에 선택' : FIELD_LABELS[importField];
   const title = folder === 'all'
     ? reading === 'all' ? '전체 논문' : readingLabel(reading)
-    : folder === 'unfiled' ? '미분류' : currentFolder?.name ?? '폴더';
+    : folder === 'unfiled' ? '내 폴더 미지정' : fieldFolder?.name ?? currentFolder?.name ?? '폴더';
 
   const chooseFolder = (id: string) => {
     const params = new URLSearchParams(search);
@@ -229,11 +266,11 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
 
   const chooseCollection = (reading: ReadingFilter) => {
     chooseFolder('all');
-    setView((previous) => ({ ...previous, reading }));
+    setView((previous) => ({ ...previous, filter: 'all', reading }));
   };
   const openFolder = (id: string) => {
     chooseFolder(id);
-    setView((previous) => ({ ...previous, reading: 'all' }));
+    setView((previous) => ({ ...previous, filter: 'all', reading: 'all' }));
   };
 
   const loadLibrary = useCallback(async () => {
@@ -257,6 +294,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
         for (const id of previous) if (present.has(id)) kept.add(id);
         return kept;
       });
+      return papers;
     } catch (error) {
       if (!controller.signal.aborted) setLoadError((error as Error).message);
     }
@@ -345,9 +383,11 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const { folderCounts, readingCounts } = useMemo(() => {
     const folderCounts = new Map<string, number>();
     const readingCounts = { starred: 0, reading: 0 };
+    const count = (id: string) => folderCounts.set(id, (folderCounts.get(id) ?? 0) + 1);
     for (const paper of data?.papers ?? []) {
-      const id = paper.folderId ?? 'unfiled';
-      folderCounts.set(id, (folderCounts.get(id) ?? 0) + 1);
+      count(fieldFolderId(libraryField(paper)));
+      if (!paper.folderIds.length) count('unfiled');
+      for (const id of paper.folderIds) count(id);
       if (paper.readStatus === 'reading') readingCounts.reading++;
       if (paper.starred) readingCounts.starred++;
     }
@@ -360,8 +400,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     if (!list) return [];
     const hasRestrictions = folder !== 'all' || filter !== 'all' || reading !== 'all';
     const filtered = hasRestrictions ? list.filter((p) =>
-      (folder === 'all' || p.folderId === (folder === 'unfiled' ? null : folder)) &&
-      (filter === 'all' || p.field === (filter === 'unconfirmed' ? null : filter)) &&
+      matchesFolder(p, folder) &&
+      (filter === 'all' || (filter === 'unconfirmed' ? p.field === null : libraryField(p) === filter)) &&
       (reading === 'all' || (reading === 'starred' ? p.starred : p.readStatus === reading)),
     ) : list;
     if (!query || sort === 'recent') return filtered;
@@ -383,14 +423,16 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     : undefined;
   const active = retainedPreview ?? (listReady ? visible[activeIndex] ?? visible[0] : undefined);
   const activeId = active?.id;
-  const showCompactPreview = compactPreview && activeId !== undefined && !selectionMode;
+  const showCompactPreview = compact && disclosure === 'open' && activeId !== undefined && !selectionMode;
+  const expanded = !compact && disclosure !== 'closed' && !selectionMode;
   const comparisonPapers = useMemo(() => comparisonIds?.flatMap((id) => {
     const paper = data?.papers.find((paper) => paper.id === id);
     return paper ? [paper] : [];
   }), [comparisonIds, data]);
   useLayoutEffect(() => {
+    if (listReady && activeIndex < 0) setDisclosure('auto');
     if (activeId && activeId !== view.paperId) setView((previous) => ({ ...previous, paperId: activeId }));
-  }, [activeId, view.paperId]);
+  }, [activeId, view.paperId, listReady, activeIndex]);
   useLayoutEffect(() => {
     const list = listRef.current;
     const row = activeId ? list?.querySelector<HTMLElement>('[data-active]') : null;
@@ -399,9 +441,15 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     const bottom = top + Math.min(row.offsetHeight, list.clientHeight);
     if (list.scrollTop > top) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-  }, [activeId, activeIndex, selectionMode, showCompactPreview, sort]);
+  }, [activeId, activeIndex, selectionMode, showCompactPreview, expanded, sort]);
+  const activatePaper = (id: string) => {
+    const current = activeId === id;
+    if (!current) setView((previous) => ({ ...previous, paperId: id }));
+    setDisclosure(current && expanded ? 'closed' : 'open');
+    if (compact) requestAnimationFrame(() => backToListRef.current?.focus({ preventScroll: true }));
+  };
   const backToList = () => {
-    setCompactPreview(false);
+    setDisclosure('auto');
     requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>('[data-active] .library-row-main')?.focus({ preventScroll: true }));
   };
   const clearSearch = () => {
@@ -420,7 +468,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
   const doImport = useCallback(async (source: string | File[], previous?: ImportFeedback) => {
     if ((needsFolder && !previous) || undoing || importInFlight.current) return;
     const kind = typeof source === 'string' ? 'link' : 'pdf';
-    const context = previous?.context ?? { folder, destination, field: importField === 'auto' ? null : importField };
+    const context = previous?.context ?? { folder, destination, destinationName, field: importField === 'auto' ? null : importField };
     const initialView = viewState.current;
     importInFlight.current = true;
     setImporting(kind);
@@ -434,34 +482,35 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
         : await uploadPdfBatch(source, context.field, context.destination);
       const failures = previous ? [...previous.failures.filter(({ file }) => !file), ...newFailures] : newFailures;
       if (!mounted.current) return;
-      const moves = previous?.moves?.slice() ?? [];
+      const additions = previous?.additions?.slice() ?? [];
       let imported = 0;
       let redirected = 0;
       for (const result of successes) {
         if (!result.duplicate) imported++;
-        if (result.move) moves.push(result.move);
-        if (context.destination && result.folderId !== context.destination) redirected++;
+        if (result.addition) additions.push(result.addition);
+        if (context.destination && !result.folderIds.includes(context.destination)) redirected++;
       }
       const duplicates = successes.length - imported;
       const note = [
         previous?.note,
         imported > 0 && `${imported}편을 가져왔습니다`,
         duplicates > 0 && `이미 있던 논문 ${duplicates}개를 확인했습니다`,
-        redirected > 0 && `대상 폴더가 없어 ${redirected}개를 미분류에 저장했습니다`,
+        redirected > 0 && `대상 폴더가 없어 ${redirected}편을 해당 폴더에 추가하지 못했습니다`,
       ].filter(Boolean).join(' · ');
       const paper = successes.find((result) => !result.duplicate) ?? successes[0];
-      setImportFeedback({ kind, context, note, failures, moves, linkPaperId: kind === 'link' ? paper?.paperId : undefined });
+      setImportFeedback({ kind, context, note, failures, additions, linkPaperId: kind === 'link' ? paper?.paperId : undefined });
       if (!paper) return;
       if (kind === 'link') setInput('');
 
-      await loadLibrary();
+      const papers = await loadLibrary();
       if (!mounted.current) return;
+      const importedPaper = papers?.find(({ id }) => id === paper.paperId);
       const current = viewState.current;
       if (folderRef.current === context.folder && current.q === initialView.q && current.filter === initialView.filter &&
           current.reading === initialView.reading && (!initialView.paperId || current.paperId === initialView.paperId) &&
-          (context.folder === 'all' || (paper.folderId ?? 'unfiled') === context.folder)) {
+          importedPaper && matchesFolder(importedPaper, context.folder)) {
         setView({ q: '', filter: 'all', reading: 'all', paperId: paper.paperId });
-        if (!failures.length) setCompactPreview(false);
+        if (!failures.length) setDisclosure('auto');
       } else if (queryRef.current) {
         void loadSearch(queryRef.current);
       }
@@ -472,7 +521,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
       importInFlight.current = false;
       if (mounted.current) setImporting(null);
     }
-  }, [destination, folder, importField, loadLibrary, loadSearch, needsFolder, undoing, viewState]);
+  }, [destination, destinationName, folder, importField, loadLibrary, loadSearch, needsFolder, undoing, viewState]);
 
   const retryPdfFiles = (files: File[]) => {
     if (importFeedback) void doImport(files, importFeedback);
@@ -484,21 +533,21 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     if (files.length) void doImport(files);
   }} />;
 
-  const undoMoves = async () => {
-    if (!importFeedback?.moves?.length || undoing) return;
+  const undoAdditions = async () => {
+    if (!importFeedback?.additions?.length || undoing) return;
     setUndoing(true);
     try {
-      const moves = importFeedback.moves;
-      const { restored } = await api<{ restored: string[] }>('/api/papers/import/undo-moves', {
-        method: 'POST', json: { tokens: moves.map((move) => move.undoToken) },
+      const tokens = importFeedback.additions.map(({ undoToken }) => undoToken);
+      const { restored } = await api<{ restored: string[] }>('/api/papers/import/undo-additions', {
+        method: 'POST', json: { tokens },
       });
-      const skipped = moves.length - restored.length;
+      const skipped = tokens.length - restored.length;
       setImportFeedback({
         ...importFeedback,
-        moves: undefined,
+        additions: undefined,
         note: [
-          restored.length > 0 && `${restored.length}편의 폴더 이동을 취소했습니다`,
-          skipped > 0 && `이후 폴더나 논문이 변경된 ${skipped}편은 그대로 두었습니다`,
+          restored.length > 0 && `${restored.length}편의 폴더 추가를 취소했습니다`,
+          skipped > 0 && `이미 소속이 변경된 ${skipped}편은 그대로 두었습니다`,
         ].filter(Boolean).join(' · '),
       });
       void reload();
@@ -563,13 +612,32 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
     }
   };
 
+  const manageIds = (ids: ReadonlySet<string>) => {
+    if (!data) return;
+    setManaging({
+      papers: data.papers.filter((paper) => ids.has(paper.id)),
+      hiddenCount: selectionMode && !searching && !searchError ? hiddenCount : 0,
+    });
+  };
+
+  const actions = active && (expanded || showCompactPreview) ? (
+    <PaperActions
+      key={`actions-${active.id}`}
+      paper={active}
+      onChanged={reload}
+      onEdit={() => setEditingPaper(active)}
+      onManage={() => manageIds(new Set([active.id]))}
+      onDelete={() => void remove(active)}
+    />
+  ) : null;
+
   const deleteFolder = async () => {
-    if (!currentFolder || !confirm(`“${currentFolder.name}” 폴더를 삭제할까요?\n논문은 남고 미분류로 이동합니다.`)) return;
+    if (!currentFolder || !confirm(`“${currentFolder.name}” 폴더를 삭제할까요?\n논문과 다른 폴더의 소속은 그대로 남습니다.`)) return;
     try {
       await api(`/api/folders/${currentFolder.id}`, { method: 'DELETE' });
       if (!mounted.current) return;
       if (folderRef.current === currentFolder.id) {
-        chooseFolder('all');
+        chooseCollection('all');
         headingRef.current?.focus({ preventScroll: true });
       }
       void reload();
@@ -597,8 +665,12 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           <FolderItem icon={LibraryBig} name="전체 논문" current={folder === 'all' && reading === 'all'} count={data?.papers.length} onSelect={() => chooseCollection('all')} />
           <FolderItem icon={Star} name="별표" current={folder === 'all' && reading === 'starred'} count={data ? readingCounts.starred : undefined} onSelect={() => chooseCollection('starred')} />
           <FolderItem icon={BookOpen} name="읽는 중" current={folder === 'all' && reading === 'reading'} count={data ? readingCounts.reading : undefined} onSelect={() => chooseCollection('reading')} />
+          <div className="library-folder-heading library-folder-group"><h2>분야별</h2></div>
+          {FIELD_FOLDERS.map((item) => (folderCounts.has(item.id) || folder === item.id) && (
+            <FolderItem key={item.id} icon={Folder} name={item.name} current={folder === item.id} count={folderCounts.get(item.id) ?? 0} onSelect={() => openFolder(item.id)} />
+          ))}
           <div className="library-folder-heading library-folder-group">
-            <h2>폴더</h2>
+            <h2>내 폴더</h2>
             <button className="library-quiet library-icon" aria-label="새 폴더 만들기" title="새 폴더 만들기" onClick={() => setFolderEditor('new')}>
               <Plus size={16} aria-hidden />
             </button>
@@ -606,7 +678,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           {folders.map((item) => (
             <FolderItem key={item.id} icon={Folder} name={item.name} current={folder === item.id} count={folderCounts.get(item.id) ?? 0} onSelect={() => openFolder(item.id)} />
           ))}
-          <FolderItem icon={Folder} name="미분류" current={folder === 'unfiled'} count={data ? folderCounts.get('unfiled') ?? 0 : undefined} onSelect={() => openFolder('unfiled')} />
+          <FolderItem icon={Folder} name="내 폴더 미지정" current={folder === 'unfiled'} count={data ? folderCounts.get('unfiled') ?? 0 : undefined} onSelect={() => openFolder('unfiled')} />
         </nav>
         <div className="library-sidebar-footer">
           <button className="library-folder-item" title={settingsTitle} onClick={onOpenSettings}>
@@ -647,12 +719,12 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
               </button>
             </div>
             <div className="library-feedback-details">
-              {!!importFeedback.moves?.length && (
-                <ul aria-label="폴더가 바뀐 기존 논문">
-                  {importFeedback.moves.map((move) => (
-                    <li key={move.undoToken}>
-                      <strong>{move.title}</strong>
-                      <span>{move.from?.name ?? '미분류'} → {move.to?.name ?? '미분류'}</span>
+              {!!importFeedback.additions?.length && (
+                <ul aria-label="내 폴더에 추가한 기존 논문">
+                  {importFeedback.additions.map(({ title, folder, undoToken }) => (
+                    <li key={undoToken}>
+                      <strong>{title}</strong>
+                      <span>내 폴더에 추가: {folder.name}</span>
                     </li>
                   ))}
                 </ul>
@@ -661,12 +733,12 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             </div>
             <div className="library-feedback-actions">
               {importFeedback.kind === 'pdf' && (
-                <PdfImportActions failures={importFeedback.failures} disabled={!!importing || undoing} canChoose={!needsFolder}
+                <PdfImportActions failures={importFeedback.failures} destinationName={importFeedback.context.destinationName} disabled={!!importing || undoing} canChoose={!needsFolder}
                   onChoose={pickPdfs} onRetry={retryPdfFiles} />
               )}
-              {!!importFeedback.moves?.length && (
-                <button type="button" className="library-quiet library-outline" onClick={() => void undoMoves()} disabled={undoing}>
-                  {undoing ? '취소 중…' : '폴더 이동 실행 취소'}
+              {!!importFeedback.additions?.length && (
+                <button type="button" className="library-quiet library-outline" onClick={() => void undoAdditions()} disabled={undoing}>
+                  {undoing ? '취소 중…' : '폴더 추가 실행 취소'}
                 </button>
               )}
               {importFeedback.linkPaperId && <Link href={readHref(importFeedback.linkPaperId)} className="library-quiet">원문 읽기</Link>}
@@ -756,11 +828,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                     key={paper.id}
                     p={paper}
                     active={paper.id === activeId}
-                    onActivate={() => {
-                      if (activeId !== paper.id) setView((previous) => ({ ...previous, paperId: paper.id }));
-                      setCompactPreview(true);
-                      requestAnimationFrame(() => backToListRef.current?.focus({ preventScroll: true }));
-                    }}
+                    expanded={compact ? undefined : expanded && paper.id === activeId}
+                    onActivate={() => activatePaper(paper.id)}
                     selected={selectionMode ? selected.has(paper.id) : undefined}
                     onSelect={() => setSelected((previous) => {
                       const next = new Set(previous);
@@ -768,9 +837,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                       else next.add(paper.id);
                       return next;
                     })}
-                    onDelete={() => void remove(paper)}
                     onChanged={reload}
-                    onMove={() => setMoveIds([paper.id])}
+                    actions={actions}
                   />
                 ))}
               </ul>
@@ -807,7 +875,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                 <div className="library-selection-actions">
                   <button className="library-quiet" disabled={!canCompare} aria-describedby={!canCompare ? 'library-selection-hint' : undefined}
                     onClick={() => setComparisonIds([...selected])}>비교</button>
-                  <button className="library-quiet" disabled={!selected.size} onClick={() => setMoveIds([...selected])}>폴더로 이동</button>
+                  <button className="library-quiet" disabled={!selected.size} onClick={() => manageIds(selected)}>폴더 관리</button>
                   <button className="library-quiet" disabled={!selected.size} onClick={() => setExportOpen(true)}>목록 파일로 내보내기</button>
                   <button ref={selectionRef} className="library-quiet" onClick={() => {
                     setSelectionMode(false);
@@ -844,7 +912,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                   <ListFilter size={16} aria-hidden />
                 </summary>
                 <div className="library-tool-options">
-                  <label>
+                  {!fieldFolder && <label>
                     분야
                     <select
                       aria-label="분야 필터"
@@ -861,7 +929,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
                       <option value="unconfirmed">분야 확인 필요</option>
                       {FIELDS.map((field) => <option key={field} value={field}>{FIELD_LABELS[field]}</option>)}
                     </select>
-                  </label>
+                  </label>}
                   <label>
                     읽기 상태
                     <select
@@ -927,10 +995,10 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             {!selectionMode && (
               <div className="library-list-actions" role="group" aria-label="목록 작업">
                 <button ref={startSelectionRef} className="library-quiet library-outline" disabled={!canSelect} onClick={() => {
-                  setCompactPreview(false);
+                  setDisclosure('auto');
                   setSelectionMode(true);
                   requestAnimationFrame(() => selectionRef.current?.focus({ preventScroll: true }));
-                }}>비교할 논문 선택</button>
+                }}>논문 여러 편 선택</button>
                 <button className="library-quiet" aria-haspopup="dialog" disabled={!sortedAll.length} onClick={() => setExportOpen(true)}>
                   <Download size={15} aria-hidden />목록 파일로 내보내기
                 </button>
@@ -942,6 +1010,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           <button ref={backToListRef} className="library-quiet library-preview-back" aria-controls="library-paper-list" onClick={backToList}>
             <ArrowLeft size={17} aria-hidden />논문 목록으로
           </button>
+          {showCompactPreview && active && <PaperStar key={`star-${activeId}`} paper={active} onChanged={reload} />}
+          {showCompactPreview && actions}
           {active ? <LibraryReader key={active.id} paper={active} onChanged={reload} /> : (
             <div className="library-reader-empty">
               <FileText size={26} strokeWidth={1.35} aria-hidden />
@@ -951,6 +1021,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
         </div>
       </div>
 
+      {editingPaper && <MetadataDialog paper={editingPaper} onSaved={() => void reload()} onClose={() => setEditingPaper(null)} />}
       {!importOpen && pdfPicker}
       {importOpen && (
         <Dialog title="논문 가져오기" onClose={() => setImportOpen(false)} dismissible={!importing}>
@@ -959,9 +1030,8 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             if (input.trim()) void doImport(input.trim());
           }}>
             <p className="library-import-destination">
-              폴더: <strong>{destinationName}</strong>
-              {destination === undefined && <span>새 논문은 미분류에 저장하고, 기존 논문의 폴더는 그대로 둡니다.</span>}
-              {destination !== undefined && <span>이미 있는 논문은 이 폴더로 옮깁니다. 이동은 실행 취소할 수 있습니다.</span>}
+              <strong>{destinationName}</strong>
+              <span>{destination ? '다른 폴더 소속은 유지됩니다. 기존 논문의 폴더 추가는 실행 취소할 수 있습니다.' : '새 논문은 분야에 따라 자동 정리합니다.'}</span>
             </p>
             <Field label="가져올 논문의 분야">
               <select className={inputCls} value={importField} disabled={!!importing} onChange={(event) => {
@@ -993,7 +1063,7 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
             {importFeedback && <ImportErrors id="library-import-errors" failures={importFeedback.failures} />}
             {importFeedback?.kind === 'pdf' && (
               <div className="library-feedback-actions">
-                <PdfImportActions failures={importFeedback.failures} disabled={!!importing} canChoose={false} onChoose={pickPdfs} onRetry={retryPdfFiles} />
+                <PdfImportActions failures={importFeedback.failures} destinationName={importFeedback.context.destinationName} disabled={!!importing} canChoose={false} onChoose={pickPdfs} onRetry={retryPdfFiles} />
               </div>
             )}
             {drop && <DropTarget folder={destinationName} field={importFieldLabel} />}
@@ -1018,18 +1088,18 @@ export function Library({ sidebarOpen, viewState, onOpenSettings, onToggleSideba
           }}
         />
       )}
-      {moveIds && (
-        <MovePapersDialog
-          count={moveIds.length}
-          hiddenCount={selectionMode && !searching && !searchError ? hiddenCount : 0}
+      {managing && (
+        <ManageFoldersDialog
+          {...managing}
           folders={folders}
-          onClose={() => setMoveIds(null)}
-          onMove={async (folderId) => {
-            await api('/api/papers/folder', { method: 'PUT', json: { paperIds: moveIds, folderId } });
+          onClose={() => setManaging(null)}
+          onSave={async (add, remove) => {
+            const paperIds = managing.papers.map(({ id }) => id);
+            await api('/api/papers/folder', { method: 'PUT', json: { paperIds, add, remove } });
+            setManaging(null);
             void reload();
-            setMoveIds(null);
             if (selectionMode) requestAnimationFrame(() => selectionRef.current?.focus({ preventScroll: true }));
-            toast(`${moveIds.length}편을 옮겼습니다`);
+            toast('폴더 소속을 저장했습니다');
           }}
         />
       )}
@@ -1070,8 +1140,9 @@ function ImportErrors({ id, failures }: { id?: string; failures: ImportFailure[]
   );
 }
 
-export function PdfImportActions({ failures, disabled, canChoose, onChoose, onRetry }: {
+export function PdfImportActions({ failures, destinationName, disabled, canChoose, onChoose, onRetry }: {
   failures: ImportFailure[];
+  destinationName: string;
   disabled: boolean;
   canChoose: boolean;
   onChoose(): void;
@@ -1082,6 +1153,7 @@ export function PdfImportActions({ failures, disabled, canChoose, onChoose, onRe
     {canChoose && failures.length > 0 && (
       <button type="button" className="library-quiet library-outline" onClick={onChoose} disabled={disabled}>다른 PDF 선택</button>
     )}
+    {retryable && <small>다시 시도 시 {destinationName}</small>}
     {retryable && (
       <button type="button" className="library-quiet library-outline"
         onClick={() => onRetry(failures.flatMap(({ file }) => file ? [file] : []))} disabled={disabled}>실패한 PDF 다시 시도</button>
@@ -1138,7 +1210,7 @@ function DropTarget({ folder, field }: { folder: string; field: string }) {
     <div className="library-drop" aria-hidden>
       <div>
         <FileUp size={22} />
-        <span><strong>여기에 PDF를 놓아 가져오기</strong><small>폴더: {folder} · 분야: {field}</small></span>
+        <span><strong>여기에 PDF를 놓아 가져오기</strong><small>{folder} · 분야: {field}</small></span>
       </div>
     </div>
   );
@@ -1225,53 +1297,66 @@ function FolderItem({ icon: Icon, name, current, count, onSelect }: {
   );
 }
 
-function MovePapersDialog({ count, hiddenCount, folders, onClose, onMove }: {
-  count: number;
-  hiddenCount: number;
+function ManageFoldersDialog({ papers, folders, hiddenCount, onClose, onSave }: {
+  papers: PaperDto[];
   folders: FolderDto[];
+  hiddenCount: number;
   onClose(): void;
-  onMove(folderId: string | null): Promise<void>;
+  onSave(add: string[], remove: string[]): Promise<void>;
 }) {
-  const [destination, setDestination] = useState('');
-  const [moving, setMoving] = useState(false);
+  const counts = useMemo(() => {
+    const result = new Map<string, number>();
+    for (const paper of papers) {
+      for (const id of paper.folderIds) result.set(id, (result.get(id) ?? 0) + 1);
+    }
+    return result;
+  }, [papers]);
+  const [changes, setChanges] = useState(() => new Map<string, boolean>());
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const save = async () => {
+    if (!changes.size || saving) return;
+    setSaving(true);
+    setError('');
+    const add: string[] = [];
+    const remove: string[] = [];
+    for (const [id, checked] of changes) (checked ? add : remove).push(id);
+    try {
+      await onSave(add, remove);
+    } catch (failure) {
+      setError((failure as Error).message);
+      setSaving(false);
+    }
+  };
   return (
-    <Dialog title="폴더로 이동" onClose={onClose} dismissible={!moving}>
-      <form
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (!destination || moving) return;
-          setMoving(true);
-          setError('');
-          try {
-            await onMove(destination === 'unfiled' ? null : destination);
-          } catch (failure) {
-            setError((failure as Error).message);
-          } finally {
-            setMoving(false);
-          }
-        }}
-      >
-        <p className="mb-3 text-fg-muted">논문 {count}편을 옮깁니다.{hiddenCount > 0 ? ` 현재 목록 밖 논문 ${hiddenCount}편이 포함됩니다.` : ''}</p>
-        <Field label="대상 폴더">
-          <select
-            className={inputCls}
-            data-dialog-autofocus
-            value={destination}
-            disabled={moving}
-            onChange={(event) => setDestination(event.target.value)}
-          >
-            <option value="" disabled>폴더 선택</option>
-            <option value="unfiled">미분류</option>
-            {folders.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </Field>
-        {error && <p role="alert" className="mb-3 text-danger">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <button type="button" className={btnCls} disabled={moving} onClick={onClose}>취소</button>
-          <button className={primaryBtnCls} disabled={!destination || moving}>{moving ? '이동 중…' : '이동'}</button>
-        </div>
-      </form>
+    <Dialog title="폴더 관리" onClose={onClose} dismissible={!saving} footer={(close) => <>
+      <button className={btnCls} disabled={saving} onClick={close}>{folders.length ? '취소' : '닫기'}</button>
+      {!!folders.length && <button className={primaryBtnCls} disabled={!changes.size || saving} onClick={() => void save()}>{saving ? '저장 중…' : '저장'}</button>}
+    </>}>
+      {!folders.length ? <p>내 폴더에서 새 폴더를 먼저 만드세요.</p> : <>
+        <p className="mb-3 text-fg-muted">논문 {papers.length}편{hiddenCount > 0 && ` · 현재 목록 밖 논문 ${hiddenCount}편 포함`}</p>
+        {folders.map(({ id, name }, index) => {
+          const count = counts.get(id) ?? 0;
+          const all = count === papers.length;
+          const mixed = count > 0 && !all;
+          const changed = changes.get(id);
+          return <label key={id} className="flex min-h-9 items-center gap-2 break-all">
+            <input type="checkbox" disabled={saving} data-dialog-autofocus={!index || undefined}
+              checked={changed ?? all}
+              ref={(node) => { if (node) node.indeterminate = mixed && changed === undefined; }}
+              onChange={(event) => {
+                const checked = event.currentTarget.checked;
+                const next = new Map(changes);
+                if (!mixed && checked === all) next.delete(id);
+                else next.set(id, checked);
+                setChanges(next);
+              }} />
+            {name}
+            {mixed && changed === undefined && <small className="text-fg-muted">일부 선택</small>}
+          </label>;
+        })}
+      </>}
+      {error && <p role="alert" className="text-danger">{error}</p>}
     </Dialog>
   );
 }
@@ -1287,23 +1372,13 @@ function progressLabel(paper: PaperDto) {
   return `번역 ${Math.floor((done / total) * 100)}%`;
 }
 
-function PaperRow({ p, active, onActivate, selected, onSelect, onDelete, onChanged, onMove }: {
-  p: PaperDto;
-  active: boolean;
-  onActivate(): void;
-  selected?: boolean;
-  onSelect(): void;
-  onDelete(): void;
-  onChanged(): Promise<void>;
-  onMove(): void;
-}) {
+function usePaperOrganization(paper: PaperDto, onChanged: () => Promise<void>) {
   const [updating, setUpdating] = useState(false);
-  const [renaming, setRenaming] = useState(false);
   const toast = useToast();
   const updateOrganization = async (patch: { starred?: boolean; readStatus?: PaperDto['readStatus'] }) => {
     setUpdating(true);
     try {
-      await api(`/api/papers/${p.id}`, { method: 'PATCH', json: patch });
+      await api(`/api/papers/${paper.id}`, { method: 'PATCH', json: patch });
       await onChanged();
     } catch (error) {
       toast((error as Error).message, { tone: 'error' });
@@ -1311,16 +1386,83 @@ function PaperRow({ p, active, onActivate, selected, onSelect, onDelete, onChang
       setUpdating(false);
     }
   };
+  return { updating, updateOrganization };
+}
+
+function PaperStar({ paper, onChanged }: { paper: PaperDto; onChanged(): Promise<void> }) {
+  const { updating, updateOrganization } = usePaperOrganization(paper, onChanged);
+  return (
+    <button
+      aria-label={`${paper.title} 별표`}
+      aria-pressed={paper.starred}
+      title={paper.starred ? '별표 해제' : '별표 추가'}
+      disabled={updating}
+      className="library-quiet library-icon library-star"
+      onClick={() => void updateOrganization({ starred: !paper.starred })}
+    >
+      <Star size={16} fill={paper.starred ? 'currentColor' : 'none'} aria-hidden />
+    </button>
+  );
+}
+
+function PaperActions({ paper, onChanged, onEdit, onManage, onDelete }: {
+  paper: PaperDto;
+  onChanged(): Promise<void>;
+  onEdit(): void;
+  onManage(): void;
+  onDelete(): void;
+}) {
+  const { updating, updateOrganization } = usePaperOrganization(paper, onChanged);
+  return (
+    <div id="library-paper-actions" className="library-row-options">
+      <p className="library-row-detail">
+        <span className="library-row-field">{fieldLabel(paper)} · </span>{progressLabel(paper)}
+        {paper.status.analysis ? ' · 분석' : ''}{paper.status.mindmap ? ' · 마인드맵' : ''}
+        {paper.lastOpenedAt ? ` · 최근 열람 ${openedLabel(paper.lastOpenedAt)}` : ' · 열어 본 적 없음'}
+      </p>
+      <div className="library-row-reading">
+        <Link href={readHref(paper.id)} className="library-quiet"><BookOpen size={15} aria-hidden />원문 읽기</Link>
+        <label className="library-read-status">
+          읽기 상태
+          <select
+            className={inputCls}
+            value={paper.readStatus}
+            disabled={updating}
+            onChange={(event) => void updateOrganization({ readStatus: event.target.value as PaperDto['readStatus'] })}
+          >
+            {Object.entries(READ_STATUSES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="library-row-manage">
+        <button className="library-quiet" onClick={onManage}><Folder size={14} aria-hidden />폴더 관리</button>
+        <button className="library-quiet" onClick={onEdit}><Pencil size={14} aria-hidden />정보 수정</button>
+        <button className="library-quiet library-remove" onClick={onDelete}><Trash2 size={14} aria-hidden />삭제</button>
+      </div>
+    </div>
+  );
+}
+
+function PaperRow({ p, active, expanded, onActivate, selected, onSelect, onChanged, actions }: {
+  p: PaperDto;
+  active: boolean;
+  expanded?: boolean;
+  onActivate(): void;
+  selected?: boolean;
+  onSelect(): void;
+  onChanged(): Promise<void>;
+  actions: React.ReactNode;
+}) {
+  const toast = useToast();
   const running = isJobRunning(p);
   const meta = [authorShort(p), p.year, p.journal].filter(Boolean).join(' · ');
   const match = p.searchMatch;
-  const href = readHref(p.id);
   const rowText = (
     <span className="library-row-text">
       <span className="library-paper-title">{p.title}</span>
       <span className="library-paper-meta">
-        <span className="library-paper-byline">{meta || (p.field ? FIELD_LABELS[p.field] : progressLabel(p))}</span>
-        <span>{READ_STATUSES[p.readStatus]}</span>
+        <span className="library-paper-byline" data-field={!meta || undefined}>{meta || fieldLabel(p)}</span>
+        {!expanded && <span>{READ_STATUSES[p.readStatus]}</span>}
       </span>
     </span>
   );
@@ -1340,52 +1482,21 @@ function PaperRow({ p, active, onActivate, selected, onSelect, onDelete, onChang
 
   return (
     <li className="library-row" data-active={active || undefined}>
-      <button className="library-row-main" aria-current={active || undefined} aria-label={p.title} title={p.title} onClick={onActivate}>
-        <FileText className="library-row-glyph" size={18} aria-hidden />
+      <button
+        className="library-row-main"
+        aria-current={active || undefined}
+        aria-expanded={expanded}
+        aria-controls={expanded ? 'library-paper-actions' : undefined}
+        aria-label={p.title}
+        title={p.title}
+        onClick={onActivate}
+      >
+        <ChevronRight className="library-row-chevron" size={18} strokeWidth={2.5} aria-hidden />
         {rowText}
       </button>
       {match && <LibrarySearchMatch match={match} paperId={p.id} />}
-      <button
-        aria-label={`${p.title} 별표`}
-        aria-pressed={p.starred}
-        title={p.starred ? '별표 해제' : '별표 추가'}
-        disabled={updating}
-        className="library-quiet library-icon library-star"
-        onClick={() => void updateOrganization({ starred: !p.starred })}
-      >
-        <Star size={16} fill={p.starred ? 'currentColor' : 'none'} aria-hidden />
-      </button>
-      <details className="library-row-tools" onKeyDown={collapseOnEscape}>
-        <summary className="library-quiet library-icon" aria-label={`${p.title} 관리`} title="논문 관리">
-          <Ellipsis size={18} aria-hidden />
-        </summary>
-        <div className="library-row-options">
-          <p className="library-row-detail">
-            {p.field ? FIELD_LABELS[p.field] : '분야 확인 필요'} · {progressLabel(p)}
-            {p.status.analysis ? ' · 분석' : ''}{p.status.mindmap ? ' · 마인드맵' : ''}
-            {p.lastOpenedAt ? ` · 최근 열람 ${openedLabel(p.lastOpenedAt)}` : ' · 열어 본 적 없음'}
-          </p>
-          <Link href={href} className="library-quiet">원문 읽기</Link>
-          <label className="library-read-status">
-            읽기 상태
-            <select
-              className={inputCls}
-              value={p.readStatus}
-              disabled={updating}
-              onChange={(event) => void updateOrganization({ readStatus: event.target.value as PaperDto['readStatus'] })}
-            >
-              {Object.entries(READ_STATUSES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </select>
-          </label>
-          <button className="library-quiet" onClick={(event) => { closeDisclosure(event); onMove(); }}>폴더로 이동</button>
-          <button className="library-quiet" onClick={(event) => { closeDisclosure(event); setRenaming(true); }}>
-            <Pencil size={14} aria-hidden /> 이름 변경
-          </button>
-          <button className="library-quiet" onClick={(event) => { closeDisclosure(event); onDelete(); }}>
-            <Trash2 size={14} aria-hidden /> 삭제
-          </button>
-        </div>
-      </details>
+      <PaperStar paper={p} onChanged={onChanged} />
+      {expanded && actions}
       {p.job && (running || p.job.status === 'error' || (!p.hasPdf && p.job.message)) && (
         <div className="library-row-job">
           {running ? (
@@ -1398,53 +1509,7 @@ function PaperRow({ p, active, onActivate, selected, onSelect, onDelete, onChang
           ) : <p className={p.job.status === 'error' ? 'library-error' : ''}>{p.job.status === 'error' ? p.job.error || '가져오기 실패' : p.job.message}</p>}
         </div>
       )}
-      {renaming && <RenamePaperDialog paper={p} onClose={() => setRenaming(false)} onChanged={onChanged} />}
     </li>
-  );
-}
-
-function RenamePaperDialog({ paper, onClose, onChanged }: { paper: PaperDto; onClose(): void; onChanged(): void }) {
-  const [title, setTitle] = useState(paper.title);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const toast = useToast();
-
-  const save = async () => {
-    if (!title.trim() || saving) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await api(`/api/papers/${paper.id}`, { method: 'PATCH', json: { title } });
-      toast('논문 이름을 변경했습니다');
-      onClose();
-      void onChanged();
-    } catch (e) {
-      setError((e as Error).message);
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Dialog
-      title="논문 이름 변경"
-      onClose={onClose}
-      dismissible={!saving}
-      footer={(close) => (
-        <>
-          <button className={btnCls} disabled={saving} onClick={close}>
-            취소
-          </button>
-          <button className={primaryBtnCls} disabled={saving || !title.trim()} onClick={() => void save()}>
-            {saving ? '저장 중…' : '저장'}
-          </button>
-        </>
-      )}
-    >
-      <Field label="이름" hint="앱에 표시되는 이름만 바뀌며 원본 PDF 파일은 바뀌지 않습니다.">
-        <textarea data-dialog-autofocus className={`${inputCls} h-20 resize-y`} value={title} onChange={(e) => setTitle(e.target.value)} />
-      </Field>
-      {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
-    </Dialog>
   );
 }
 

@@ -27,9 +27,10 @@ vi.mock('../src/server/services/openalex', async (original) => ({
 
 import { PATHS } from '../src/server/config';
 import { db, getPaper, migratePaperFolders, refreshFts } from '../src/server/db';
+import { folderIdsForPaper } from '../src/server/folders';
 import { HttpError } from '../src/server/http-error';
 import { startJob, type JobCtx } from '../src/server/jobs';
-import { extractBlocks } from '../src/server/pdf/extract';
+import { extractBlocks, type ExtractionResult } from '../src/server/pdf/extract';
 import { folders } from '../src/server/routes/folders';
 import { papers } from '../src/server/routes/papers';
 import { getWork } from '../src/server/services/crossref';
@@ -48,13 +49,14 @@ const create = async (name: string) => {
   expect(response.status).toBe(200);
   return response.json() as Promise<{ id: string; name: string; createdAt: string; updatedAt: string }>;
 };
-const move = (paperIds: string[], folderId: string | null) => request('/papers/folder', 'PUT', { paperIds, folderId });
+const change = (paperIds: string[], add: string[], remove: string[] = []) => request('/papers/folder', 'PUT', { paperIds, add, remove });
+const undo = (tokens: string[]) => request('/papers/import/undo-additions', 'POST', { tokens });
 const extraction = { pageCount: 1, title: 'Uploaded title', blocks: [] };
 const ctx: JobCtx = { jobId: 'job', signal: new AbortController().signal, progress: vi.fn(), message: vi.fn(), delta: vi.fn(), setText: vi.fn(), emit: vi.fn() };
 const metadata: WorkMeta = { title: 'New metadata paper', authors: [], year: null, journal: null, volume: null, issue: null, pages: null, abstract: null };
 
 beforeEach(() => {
-  db.exec('DROP TRIGGER IF EXISTS fail_folder_move; DELETE FROM papers; DELETE FROM folders; DELETE FROM papers_fts');
+  db.exec('DROP TRIGGER IF EXISTS fail_membership; DELETE FROM papers; DELETE FROM folders; DELETE FROM papers_fts');
   vi.clearAllMocks();
   vi.mocked(extractBlocks).mockReset().mockResolvedValue(extraction);
   vi.mocked(getWork).mockReset().mockResolvedValue(null);
@@ -96,75 +98,118 @@ describe('persistent flat folder routes', () => {
     }
   });
 
-  it('moves and clears batches without changing independent paper metadata', async () => {
+  it('returns one paper with sorted memberships everywhere and ignores redundant changes', async () => {
+    const a = await create('A');
+    const b = await create('B');
+    const folderIds = [a.id, b.id].sort();
+    refreshFts('a');
+    await change(['a'], [a.id]);
+    expect(await (await change(['a'], [b.id])).json()).toMatchObject([{ id: 'a', folderIds }]);
+    db.exec("UPDATE papers SET updated_at='unchanged' WHERE id='a'");
+    expect(await (await change(['a'], [b.id])).json()).toMatchObject([{ id: 'a', folderIds }]);
+    expect(getPaper('a')?.updated_at).toBe('unchanged');
+    expect(await (await app.request('/api/papers')).json()).toMatchObject([{ id: 'a', folderIds }, { id: 'b', folderIds: [] }]);
+    expect(await (await app.request('/api/papers?q=Existing')).json()).toMatchObject([{ id: 'a', folderIds }]);
+    for (const response of [
+      await app.request('/api/papers/a'), await request('/papers/a/reading-session', 'POST', {}),
+      await request('/papers/a/field', 'PUT', { field: 'life' }), await request('/papers/a', 'PATCH', { starred: true }),
+    ]) expect(await response.json()).toMatchObject({ id: 'a', folderIds });
+  });
+
+  it('applies only the requested differences to mixed membership in input order', async () => {
+    const a = await create('A');
+    const b = await create('B');
+    const c = await create('C');
+    await change(['a'], [a.id, c.id]);
+    await change(['b'], [b.id]);
+    db.exec("UPDATE papers SET updated_at='old'");
+    const batch = await change(['b', 'a'], [b.id], [a.id]);
+    expect(await batch.json()).toMatchObject([{ id: 'b', folderIds: [b.id] }, { id: 'a', folderIds: [b.id, c.id].sort() }]);
+    expect(getPaper('b')?.updated_at).toBe('old');
+    expect(getPaper('a')?.updated_at).not.toBe('old');
+    expect(await (await change(['b'], [], [b.id])).json()).toMatchObject([{ id: 'b', folderIds: [] }]);
+  });
+
+  it('validates all destinations and papers, then rolls back removal, insertion and timestamps on the second failure', async () => {
+    const { id } = await create('Project');
+    const other = await create('Other');
+    await change(['a', 'b'], [other.id]);
+    db.exec("UPDATE papers SET updated_at='old'");
+    expect((await change(['a', 'missing'], [id])).status).toBe(404);
+    expect((await change(['a'], [id, 'missing'], [other.id])).status).toBe(404);
+    expect((await change(['a'], [id], ['missing'])).status).toBe(404);
+    db.exec("CREATE TRIGGER fail_membership BEFORE INSERT ON paper_folders WHEN NEW.paper_id='b' BEGIN SELECT RAISE(ABORT,'injected failure'); END");
+    expect((await change(['a', 'b'], [id], [other.id])).status).toBe(500);
+    for (const paperId of ['a', 'b']) {
+      expect(folderIdsForPaper(paperId)).toEqual([other.id]);
+      expect(getPaper(paperId)?.updated_at).toBe('old');
+    }
+  });
+
+  it.each([{}, { paperIds: ['a'], folderId: null }, { paperIds: ['a'], add: ['x'] }, { paperIds: ['a'], remove: ['x'] },
+    { paperIds: [], add: ['x'], remove: [] }, { paperIds: ['a'], add: [], remove: [] },
+    { paperIds: ['a', 'a'], add: ['x'], remove: [] }, { paperIds: [1], add: ['x'], remove: [] },
+    { paperIds: [' '], add: ['x'], remove: [] }, { paperIds: ['a'], add: ['x'], remove: ['x'] },
+    { paperIds: ['a'], add: ['x', 'x'], remove: [] }, { paperIds: ['a'], add: [], remove: ['x', 'x'] },
+    { paperIds: ['a'], add: [1], remove: [] }, { paperIds: ['a'], add: [], remove: [null] },
+    { paperIds: ['a'], add: [' '], remove: [] }, { paperIds: ['a'], add: [], remove: [''] }, [], null])('rejects invalid batch requests: %j', async (body) => {
+    const response = await request('/papers/folder', 'PUT', body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: '논문과 추가·제거할 폴더를 확인하세요' });
+    expect(folderIdsForPaper('a')).toEqual([]);
+  });
+
+  it.each(['remove', 'delete'])('preserves other memberships, PDF and saved work on %s', async (action) => {
     const folder = await create('Project');
     const other = await create('Other');
-    db.prepare("UPDATE papers SET starred=1, read_status='reading', field='physics' WHERE id='a'").run();
-    expect((await move(['a', 'b'], folder.id)).status).toBe(200);
-    expect(getPaper('a')).toMatchObject({ folder_id: folder.id, starred: 1, read_status: 'reading', field: 'physics' });
-    expect(getPaper('a')?.updated_at).not.toBe('2020-01-01');
-    await move(['a'], other.id);
-    expect(getPaper('a')?.folder_id).toBe(other.id);
-    expect(getPaper('b')?.folder_id).toBe(folder.id);
-    const cleared = await move(['a', 'b'], null);
-    expect(await cleared.json()).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'a', folderId: null })]));
-    expect(getPaper('a')?.folder_id).toBeNull();
-    expect(await (await app.request('/api/papers/a')).json()).toMatchObject({ folderId: null });
-    expect(await (await app.request('/api/papers')).json()).toEqual(expect.arrayContaining([expect.objectContaining({ folderId: null })]));
-  });
-
-  it('validates the entire batch before moving and rolls back database failures', async () => {
-    const folder = await create('Project');
-    expect((await move(['a', 'missing'], folder.id)).status).toBe(404);
-    expect((await move(['a'], 'missing')).status).toBe(404);
-    expect(getPaper('a')).toMatchObject({ folder_id: null, updated_at: '2020-01-01' });
-    db.exec("CREATE TRIGGER fail_folder_move BEFORE UPDATE OF folder_id ON papers WHEN NEW.id='b' BEGIN SELECT RAISE(ABORT,'injected failure'); END");
-    expect((await move(['a', 'b'], folder.id)).status).toBe(500);
-    expect(getPaper('a')).toMatchObject({ folder_id: null, updated_at: '2020-01-01' });
-  });
-
-  it.each([{}, { paperIds: [] }, { paperIds: ['a'] }, { paperIds: ['a'], folderId: '' }, { paperIds: ['a'], folderId: 1 },
-    { paperIds: ['a', 'a'], folderId: null }, { paperIds: [1], folderId: null }, { paperIds: [' '], folderId: null }, [], null])('rejects invalid batch requests: %j', async (body) => {
-    expect((await request('/papers/folder', 'PUT', body)).status).toBe(400);
-    expect(getPaper('a')?.folder_id).toBeNull();
-  });
-
-  it('deletes only the folder and unfiles its papers, preserving PDFs and saved work', async () => {
-    const folder = await create('Project');
-    await move(['a'], folder.id);
-    db.prepare("UPDATE papers SET pdf_file='a.pdf' WHERE id='a'").run();
-    db.prepare("INSERT INTO artifacts(paper_id,kind,content,updated_at) VALUES('a','summary','Saved work','2020')").run();
-    expect((await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' })).status).toBe(200);
-    expect(getPaper('a')).toMatchObject({ folder_id: null, pdf_file: 'a.pdf', title: 'Existing paper' });
+    await change(['a'], [folder.id, other.id]);
+    db.exec(`UPDATE papers SET pdf_file='a.pdf', starred=1, read_status='reading', field='physics', updated_at='old' WHERE id='a';
+      INSERT INTO artifacts(paper_id,kind,content,updated_at) VALUES('a','analysis','Saved work','2020')`);
+    const result = action === 'delete' ? await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' }) : await change(['a'], [], [folder.id]);
+    expect(result.status).toBe(200);
+    expect(folderIdsForPaper('a')).toEqual([other.id]);
+    expect(getPaper('a')).toMatchObject({ pdf_file: 'a.pdf', title: 'Existing paper', starred: 1, read_status: 'reading', field: 'physics' });
+    expect(getPaper('a')?.updated_at).not.toBe('old');
+    expect(getPaper('b')?.updated_at).toBe('2020-01-01');
     expect(db.prepare("SELECT content FROM artifacts WHERE paper_id='a'").get()?.content).toBe('Saved work');
-    expect(await (await app.request('/api/folders')).json()).toEqual([]);
   });
 });
 
 describe('folder import contract', () => {
-  it('preserves duplicate assignments when omitted and applies explicit destination or null', async () => {
+  it('adds only a missing link destination and keeps the original field and folders on omission, null and repeated imports', async () => {
     const folder = await create('Project');
-    await move(['a'], folder.id);
-    expect(await importFromInput('10.1234/existing', null)).toEqual({ paperId: 'a', folderId: folder.id, duplicate: true });
-    expect(getPaper('a')?.folder_id).toBe(folder.id);
-    const cleared = await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: null });
-    expect(cleared.status).toBe(200);
-    expect(await cleared.json()).toMatchObject({
-      paperId: 'a',
-      folderId: null,
-      move: { from: { id: folder.id, name: folder.name }, to: null, undoToken: expect.any(String) },
-    });
-    expect(getPaper('a')?.folder_id).toBeNull();
-    await importFromInput('10.1234/existing', null, folder.id);
-    expect(getPaper('a')?.folder_id).toBe(folder.id);
-    const response = await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: 'missing' });
-    expect(response.status).toBe(404);
-    expect(getPaper('a')?.folder_id).toBe(folder.id);
+    const other = await create('Other');
+    await change(['a'], [folder.id]);
+    db.exec("UPDATE papers SET field='medicine' WHERE id='a'");
+    for (const folderId of [undefined, null, folder.id]) {
+      const response = await request('/papers/import', 'POST', { input: '10.1234/existing', folderId, field: 'life' });
+      expect(await response.json()).toEqual({ paperId: 'a', folderIds: [folder.id], duplicate: true });
+    }
+    const result = await importFromInput('10.1234/existing', 'life', other.id);
+    expect(result).toEqual({ paperId: 'a', duplicate: true, folderIds: [folder.id, other.id].sort(),
+      addition: { title: 'Existing paper', folder: { id: other.id, name: other.name }, undoToken: expect.any(String) } });
+    expect((await importFromInput('10.1234/existing', null, other.id)).addition).toBeUndefined();
+    expect((await request('/papers/import', 'POST', { input: '10.1234/existing', folderId: 'missing' })).status).toBe(404);
+    expect(getPaper('a')?.field).toBe('medicine');
+    const tokens = [result.addition!.undoToken];
+    expect(await (await undo(tokens)).json()).toEqual({ restored: ['a'] });
+    expect(folderIdsForPaper('a')).toEqual([folder.id]);
+    expect(await (await undo(tokens)).json()).toEqual({ restored: [] });
+  });
+
+  it('rolls back a new paper when its membership cannot be stored', async () => {
+    const folder = await create('Project');
+    vi.mocked(getWork).mockResolvedValue(metadata);
+    db.exec("CREATE TRIGGER fail_membership BEFORE INSERT ON paper_folders BEGIN SELECT RAISE(ABORT,'injected failure'); END");
+    await expect(importFromInput('10.1234/new', null, folder.id)).rejects.toThrow('injected failure');
+    expect(db.prepare("SELECT id FROM papers WHERE doi='10.1234/new'").get()).toBeUndefined();
+    expect(db.prepare('SELECT paper_id FROM papers_fts').all()).toEqual([]);
+    expect(startJob).not.toHaveBeenCalled();
   });
 
   it('keeps recent list and search order stable during PDF previews and only moves a paper when entering the reader', async () => {
     const folder = await create('Archive');
-    await move(['a', 'b'], folder.id);
+    await change(['a', 'b'], [folder.id]);
     db.prepare("UPDATE papers SET last_opened_at='2026-01-01' WHERE id='b'").run();
     db.prepare("UPDATE papers SET pdf_file='a.pdf', page_count=4 WHERE id='a'").run();
     copyFileSync(new URL('./fixtures/reading-position.pdf', import.meta.url), join(PATHS.pdfs, 'a.pdf'));
@@ -186,18 +231,18 @@ describe('folder import contract', () => {
     expect(opened.status).toBe(200);
     const { lastOpenedAt } = await opened.json();
     expect(typeof lastOpenedAt).toBe('string');
-    expect(await (await app.request('/api/papers/a')).json()).toMatchObject({ id: 'a', folderId: folder.id, lastReadPage: 3, lastOpenedAt });
+    expect(await (await app.request('/api/papers/a')).json()).toMatchObject({ id: 'a', folderIds: [folder.id], lastReadPage: 3, lastOpenedAt });
     expect(await recent()).toEqual(['a', 'b']);
     expect(await recent('?q=paper')).toEqual(['a', 'b']);
-    expect(getPaper('a')).toMatchObject({ folder_id: folder.id, read_status: before.read_status, updated_at: before.updated_at });
+    expect(getPaper('a')).toMatchObject({ read_status: before.read_status, updated_at: before.updated_at });
     expect((await app.request('/api/papers/missing/reading-session', { method: 'POST' })).status).toBe(404);
   });
 
-  it('undoes only still-current duplicate moves in a mixed PDF batch and preserves newer metadata', async () => {
+  it('undoes only still-current additions in a mixed PDF batch and preserves newer metadata and other memberships', async () => {
     const from = await create('Source');
     const to = await create('Destination');
     const later = await create('Later');
-    await move(['a', 'b'], from.id);
+    await change(['a', 'b'], [from.id]);
     db.prepare("UPDATE papers SET doi='10.1234/other' WHERE id='b'").run();
     vi.mocked(extractBlocks).mockResolvedValueOnce({
       ...extraction, blocks: [{ idx: 0, page: 1, text: 'doi:10.1234/existing', lines: [], pageW: 100, pageH: 100, isRef: false, kind: 'body', spans: [] }],
@@ -212,51 +257,53 @@ describe('folder import contract', () => {
     const uploaded = await app.request('/api/papers/upload', { method: 'POST', body: form });
     const results = await uploaded.json();
     expect(results).toEqual([
-      expect.objectContaining({ paperId: 'a', folderId: to.id, move: { title: 'Existing paper', from: { id: from.id, name: from.name }, to: { id: to.id, name: to.name }, undoToken: expect.any(String) } }),
+      expect.objectContaining({ paperId: 'a', folderIds: [from.id, to.id].sort(), addition: { title: 'Existing paper', folder: { id: to.id, name: to.name }, undoToken: expect.any(String) } }),
       { name: 'invalid.pdf', error: expect.stringContaining('PDF'), retryable: false },
-      expect.objectContaining({ paperId: 'b', folderId: to.id }),
+      expect.objectContaining({ paperId: 'b', folderIds: [from.id, to.id].sort() }),
     ]);
-    const tokens = [results[0].move.undoToken, results[2].move.undoToken];
-    await move(['a'], later.id);
-    await move(['a'], to.id);
-    const unrelated = await request('/papers/import/undo-moves', 'POST', { tokens: ['unrelated'] });
-    expect(await unrelated.json()).toEqual({ restored: [] });
-    expect(getPaper('b')?.folder_id).toBe(to.id);
+    const tokens = [results[0].addition.undoToken, results[2].addition.undoToken];
+    await change(['a'], [], [to.id]);
+    await change(['a'], [to.id]);
+    await change(['b'], [later.id]);
+    expect(await (await undo(['unrelated'])).json()).toEqual({ restored: [] });
     await request('/papers/b', 'PATCH', { starred: true });
-    const undo = () => request('/papers/import/undo-moves', 'POST', { tokens });
-    expect(await (await undo()).json()).toEqual({ restored: ['b'] });
-    expect(getPaper('a')?.folder_id).toBe(to.id);
-    expect(getPaper('b')).toMatchObject({ folder_id: from.id, starred: 1 });
-    expect(await (await undo()).json()).toEqual({ restored: [] });
+    expect(await (await undo(tokens)).json()).toEqual({ restored: ['b'] });
+    expect(folderIdsForPaper('a')).toEqual([from.id, to.id].sort());
+    expect(folderIdsForPaper('b')).toEqual([from.id, later.id].sort());
+    expect(getPaper('b')?.starred).toBe(1);
+    expect(await (await undo(tokens)).json()).toEqual({ restored: [] });
   });
 
-  it('does not move a paper out of the destination if its original folder was deleted', async () => {
-    const from = await create('Source');
-    const to = await create('Destination');
-    await move(['a'], from.id);
-    const result = await importFromInput('10.1234/existing', null, to.id);
-    await app.request(`/api/folders/${from.id}`, { method: 'DELETE' });
-    const undo = await request('/papers/import/undo-moves', 'POST', { tokens: [result.move!.undoToken] });
-    expect(await undo.json()).toEqual({ restored: [] });
-    expect(getPaper('a')?.folder_id).toBe(to.id);
+  it('expires only the deleted folder receipt even when the id is recreated', async () => {
+    const first = await create('First');
+    const second = await create('Second');
+    const a = await importFromInput('10.1234/existing', null, first.id);
+    const b = await importFromInput('10.1234/existing', null, second.id);
+    await app.request(`/api/folders/${first.id}`, { method: 'DELETE' });
+    db.prepare("INSERT INTO folders VALUES(?, 'First', 'first', 'old', 'old')").run(first.id);
+    await change(['a'], [first.id]);
+    expect(await (await undo([a.addition!.undoToken])).json()).toEqual({ restored: [] });
+    expect(await (await undo([b.addition!.undoToken])).json()).toEqual({ restored: ['a'] });
+    expect(folderIdsForPaper('a')).toEqual([first.id]);
   });
 
   it('assigns metadata imports and safely unfiles when their destination is deleted during lookup', async () => {
     const folder = await create('Project');
     vi.mocked(getWork).mockResolvedValue(metadata);
     const first = await importFromInput('10.1234/new', null, folder.id);
-    expect(getPaper(first.paperId)?.folder_id).toBe(folder.id);
+    expect(first.folderIds).toEqual([folder.id]);
+    expect(folderIdsForPaper(first.paperId)).toEqual([folder.id]);
     const lookup = Promise.withResolvers<WorkMeta>();
     vi.mocked(getWork).mockReturnValueOnce(lookup.promise);
     const pending = importFromInput('10.1234/race', null, folder.id);
     await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' });
     lookup.resolve({ ...metadata, title: 'Race paper' });
     const result = await pending;
-    expect(result.folderId).toBeNull();
-    expect(getPaper(result.paperId)?.folder_id).toBeNull();
+    expect(result.folderIds).toEqual([]);
+    expect(folderIdsForPaper(result.paperId)).toEqual([]);
   });
 
-  it('supports multipart assignment and explicit duplicate clearing', async () => {
+  it('preserves memberships on omitted, empty and repeated multipart destinations', async () => {
     const folder = await create('Project');
     vi.mocked(extractBlocks).mockResolvedValue({ ...extraction, blocks: [{ idx: 0, page: 1, text: 'doi:10.1234/existing', lines: [], pageW: 100, pageH: 100, isRef: false, kind: 'body', spans: [] }] });
     const upload = async (folderId?: string) => {
@@ -265,13 +312,15 @@ describe('folder import contract', () => {
       if (folderId !== undefined) form.append('folderId', folderId);
       return app.request('/api/papers/upload', { method: 'POST', body: form });
     };
-    expect((await upload(folder.id)).status).toBe(200);
-    expect(getPaper('a')?.folder_id).toBe(folder.id);
-    await upload();
-    expect(getPaper('a')?.folder_id).toBe(folder.id);
-    await upload('');
-    expect(getPaper('a')?.folder_id).toBeNull();
+    const [first] = await (await upload(folder.id)).json();
+    expect(first.addition.folder.id).toBe(folder.id);
+    for (const id of [undefined, '', folder.id]) {
+      const [result] = await (await upload(id)).json();
+      expect(result.folderIds).toEqual([folder.id]);
+      expect(result.addition).toBeUndefined();
+    }
     expect((await upload('missing')).status).toBe(404);
+    expect(folderIdsForPaper('a')).toEqual([folder.id]);
   });
 
   it('requires another file for an unreadable PDF but permits retry after transient errors', async () => {
@@ -291,17 +340,19 @@ describe('folder import contract', () => {
     const folder = await create('Project');
     const other = await create('Other');
     const result = await importUpload('paper.pdf', Buffer.from('%PDF mocked'), null, folder.id);
-    expect(getPaper(result.paperId)?.folder_id).toBe(folder.id);
+    expect(result.folderIds).toEqual([folder.id]);
     const runner = vi.mocked(startJob).mock.calls.at(-1)![2];
-    await move([result.paperId], other.id);
+    await change([result.paperId], [other.id], [folder.id]);
     await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' });
     await runner(ctx);
-    expect(getPaper(result.paperId)).toMatchObject({ folder_id: other.id, pdf_file: `${result.paperId}.pdf` });
+    expect(folderIdsForPaper(result.paperId)).toEqual([other.id]);
+    expect(getPaper(result.paperId)?.pdf_file).toBe(`${result.paperId}.pdf`);
     const second = await importUpload('second.pdf', Buffer.from('%PDF mocked'), null, other.id);
     const secondRunner = vi.mocked(startJob).mock.calls.at(-1)![2];
     await app.request(`/api/folders/${other.id}`, { method: 'DELETE' });
     await secondRunner(ctx);
-    expect(getPaper(second.paperId)).toMatchObject({ folder_id: null, pdf_file: `${second.paperId}.pdf` });
+    expect(folderIdsForPaper(second.paperId)).toEqual([]);
+    expect(getPaper(second.paperId)?.pdf_file).toBe(`${second.paperId}.pdf`);
   });
 
   it('handles folder deletion during asynchronous PDF extraction without a dangling reference', async () => {
@@ -312,23 +363,69 @@ describe('folder import contract', () => {
     await app.request(`/api/folders/${folder.id}`, { method: 'DELETE' });
     extracting.resolve(extraction);
     const result = await pending;
-    expect(getPaper(result.paperId)?.folder_id).toBeNull();
+    expect(result.folderIds).toEqual([]);
+    expect(folderIdsForPaper(result.paperId)).toEqual([]);
+  });
+
+  it('keeps the original membership and field if a duplicate PDF loses its destination during extraction', async () => {
+    const original = await create('Original');
+    const target = await create('Target');
+    await change(['a'], [original.id]);
+    db.exec("UPDATE papers SET field='physics' WHERE id='a'");
+    const extracting = Promise.withResolvers<ExtractionResult>();
+    vi.mocked(extractBlocks).mockReturnValueOnce(extracting.promise);
+    const pending = importUpload('race.pdf', Buffer.from('%PDF mocked'), 'life', target.id);
+    await app.request(`/api/folders/${target.id}`, { method: 'DELETE' });
+    extracting.resolve({ ...extraction, blocks: [{ idx: 0, page: 1, text: 'doi:10.1234/existing', lines: [], pageW: 100, pageH: 100, isRef: false, kind: 'body', spans: [] }] });
+    expect(await pending).toEqual({ name: 'race.pdf', paperId: 'a', duplicate: true, folderIds: [original.id] });
+    expect(getPaper('a')?.field).toBe('physics');
   });
 });
 
-it('migrates legacy databases in place, idempotently, with indexed nullable foreign keys', () => {
+it('migrates indexed legacy assignments once, preserving identities, dates and cascading only relationships', () => {
   const legacy = new DatabaseSync(':memory:');
   try {
-    legacy.exec("PRAGMA foreign_keys=ON; CREATE TABLE papers(id TEXT PRIMARY KEY,title TEXT,created_at TEXT,updated_at TEXT); INSERT INTO papers VALUES('legacy','Original','old','old')");
+    legacy.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, created_at TEXT, updated_at TEXT);
+      INSERT INTO folders VALUES('A','Project','project','created','updated');
+      CREATE TABLE papers(id TEXT PRIMARY KEY,title TEXT,created_at TEXT,updated_at TEXT,folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL);
+      CREATE INDEX papers_folder ON papers(folder_id);
+      INSERT INTO papers VALUES('p','Original','one','two','A'),('q','Unfiled','old','old',NULL)`);
     migratePaperFolders(legacy);
-    expect(legacy.prepare('SELECT * FROM papers').get()).toMatchObject({ id: 'legacy', title: 'Original', created_at: 'old', updated_at: 'old', folder_id: null });
-    legacy.exec("INSERT INTO folders VALUES('f','Project','project','old','old'); UPDATE papers SET folder_id='f'");
     migratePaperFolders(legacy);
-    expect(legacy.prepare('SELECT folder_id FROM papers').get()?.folder_id).toBe('f');
-    expect(legacy.prepare('PRAGMA index_list(papers)').all().map((row) => row.name)).toContain('papers_folder');
-    expect(() => legacy.exec("UPDATE papers SET folder_id='missing'")).toThrow();
-    legacy.exec("DELETE FROM folders WHERE id='f'");
-    expect(legacy.prepare('SELECT * FROM papers').get()).toMatchObject({ id: 'legacy', title: 'Original', folder_id: null });
+    expect(legacy.prepare('SELECT * FROM papers ORDER BY id').all()).toEqual([
+      { id: 'p', title: 'Original', created_at: 'one', updated_at: 'two' },
+      { id: 'q', title: 'Unfiled', created_at: 'old', updated_at: 'old' },
+    ]);
+    expect(legacy.prepare('SELECT * FROM folders').get()).toMatchObject({ id: 'A', created_at: 'created', updated_at: 'updated' });
+    expect(legacy.prepare('SELECT * FROM paper_folders').all()).toEqual([{ paper_id: 'p', folder_id: 'A' }]);
+    expect(legacy.prepare('PRAGMA index_list(paper_folders)').all().map((row) => row.name)).toContain('paper_folders_folder');
+    legacy.exec('DELETE FROM paper_folders');
+    migratePaperFolders(legacy);
+    expect(legacy.prepare('SELECT * FROM paper_folders').all()).toEqual([]);
+    expect(() => legacy.exec("INSERT INTO paper_folders VALUES('p','missing')")).toThrow();
+    expect(() => legacy.exec("INSERT INTO paper_folders VALUES('missing','A')")).toThrow();
+    legacy.exec("INSERT INTO paper_folders VALUES('p','A'),('q','A'); DELETE FROM papers WHERE id='p'");
+    expect(legacy.prepare('SELECT * FROM paper_folders').all()).toEqual([{ paper_id: 'q', folder_id: 'A' }]);
+    legacy.exec("DELETE FROM folders WHERE id='A'");
+    expect(legacy.prepare('SELECT * FROM paper_folders').all()).toEqual([]);
+    expect(legacy.prepare('SELECT id FROM papers').get()?.id).toBe('q');
+  } finally {
+    legacy.close();
+  }
+});
+
+it('supports databases without a folder column and rolls back an unmigratable legacy reference', () => {
+  const legacy = new DatabaseSync(':memory:');
+  try {
+    legacy.exec("PRAGMA foreign_keys=ON; CREATE TABLE papers(id TEXT PRIMARY KEY,folder_id TEXT); INSERT INTO papers VALUES('p','missing')");
+    expect(() => migratePaperFolders(legacy)).toThrow();
+    expect(legacy.prepare('SELECT folder_id FROM papers').get()?.folder_id).toBe('missing');
+    expect(legacy.prepare("SELECT name FROM sqlite_master WHERE name='paper_folders'").get()).toBeUndefined();
+    legacy.exec('ALTER TABLE papers DROP COLUMN folder_id');
+    migratePaperFolders(legacy);
+    expect(legacy.prepare('SELECT * FROM papers').get()).toEqual({ id: 'p' });
+    expect(legacy.prepare('SELECT * FROM paper_folders').all()).toEqual([]);
   } finally {
     legacy.close();
   }

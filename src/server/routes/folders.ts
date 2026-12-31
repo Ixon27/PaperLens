@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import { db, now, tx } from '../db';
-import { folderNameKey, normalizeFolderName, requireFolder, type FolderRow } from '../folders';
+import { deleteFolder, folderNameKey, normalizeFolderName, requireFolder, type FolderRow } from '../folders';
 import { HttpError } from '../http-error';
 
 export const folders = new Hono();
@@ -56,8 +56,7 @@ folders.delete('/folders/:id', (c) => {
   const id = c.req.param('id');
   tx(() => {
     requireFolder(id);
-    db.prepare('UPDATE papers SET folder_id=NULL, updated_at=? WHERE folder_id=?').run(now(), id);
-    db.prepare('DELETE FROM folders WHERE id=?').run(id);
+    deleteFolder(id);
   });
   return c.json({ ok: true });
 });

@@ -61,7 +61,7 @@ export interface PaperDto {
   lastReadPage?: number;
   starred: boolean;
   readStatus: 'unread' | 'reading' | 'read';
-  folderId: string | null;
+  folderIds: string[];
   searchMatch?: PaperSearchMatch;
   status: PaperStatus;
   job: JobDto | null;

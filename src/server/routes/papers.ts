@@ -16,7 +16,7 @@ import { deletePaper } from '../tasks/delete-paper';
 import { suggestField } from '../tasks/suggest-field';
 import type { EngineId, MadeBy } from '../../shared/models';
 import { searchPapers } from '../paper-search';
-import { folderInput, undoImportedMoves } from '../folders';
+import { changePaperFolders, folderIdsByPaper, folderIdsForPaper, folderInput, requireFolder, survivingFolderId, undoImportedAdditions } from '../folders';
 import { analysisSaveStatus } from '../analysis-persistence';
 
 export const papers = new Hono();
@@ -49,7 +49,7 @@ export function paperStatus(paperId: string, jobs: readonly JobRow[]) {
 const jobDto = (j: JobRow | undefined | null) =>
   j ? { id: j.id, kind: j.kind, status: j.status, progress: j.progress, message: j.message, error: j.error } : null;
 
-function paperDto(p: PaperRow) {
+function paperDto(p: PaperRow, folderIds: string[] = folderIdsForPaper(p.id)) {
   const jobs = latestJobs(p.id);
   const running = jobs.find((j) => j.status === 'running' || j.status === 'queued');
   const importJob = jobs.find((j) => j.kind === 'import');
@@ -74,7 +74,7 @@ function paperDto(p: PaperRow) {
     lastReadPage: p.last_read_page,
     starred: p.starred === 1,
     readStatus: p.read_status,
-    folderId: p.folder_id,
+    folderIds,
     status: paperStatus(p.id, jobs),
     // Running job first; otherwise the latest import job so its final message (e.g. "no OA PDF") stays visible.
     job: jobDto(running ?? (importJob && !p.pdf_file ? importJob : null)),
@@ -84,9 +84,10 @@ function paperDto(p: PaperRow) {
 
 papers.get('/papers', (c) => {
   const q = c.req.query('q')?.trim();
-  if (q) return c.json(searchPapers(db, q).map(({ paper, match }) => ({ ...paperDto(paper), searchMatch: match })));
+  const folders = folderIdsByPaper();
+  if (q) return c.json(searchPapers(db, q).map(({ paper, match }) => ({ ...paperDto(paper, folders.get(paper.id) ?? []), searchMatch: match })));
   const rows = db.prepare('SELECT * FROM papers ORDER BY last_opened_at DESC NULLS LAST, created_at DESC, id').all() as unknown as PaperRow[];
-  return c.json(rows.map(paperDto));
+  return c.json(rows.map((paper) => paperDto(paper, folders.get(paper.id) ?? [])));
 });
 
 papers.post('/papers/import', async (c) => {
@@ -97,14 +98,14 @@ papers.post('/papers/import', async (c) => {
   return c.json(await importFromInput(body.input, fieldInput(body.field), folderInput(body.folderId)));
 });
 
-papers.post('/papers/import/undo-moves', async (c) => {
+papers.post('/papers/import/undo-additions', async (c) => {
   const body = await c.req.json<{ tokens?: unknown }>().catch(() => { throw new HttpError(400, '올바른 JSON 실행 취소 요청을 보내세요'); });
   const tokens = body?.tokens;
   if (!Array.isArray(tokens) || !tokens.length || tokens.some((token) => typeof token !== 'string' || !token.trim()) ||
       new Set(tokens).size !== tokens.length) {
-    throw new HttpError(400, '실행 취소할 가져오기 이동을 지정하세요');
+    throw new HttpError(400, '실행 취소할 폴더 추가를 지정하세요');
   }
-  return c.json({ restored: undoImportedMoves(tokens) });
+  return c.json({ restored: undoImportedAdditions(tokens) });
 });
 
 papers.post('/papers/:id/pdf/fetch', (c) => c.json(retryPaperPdf(c.req.param('id'))));
@@ -119,7 +120,7 @@ papers.post('/papers/upload', async (c) => {
   const results = [];
   for (const f of files) {
     try {
-      results.push(await importUpload(f.name, Buffer.from(await f.arrayBuffer()), field, folderId));
+      results.push(await importUpload(f.name, Buffer.from(await f.arrayBuffer()), field, survivingFolderId(folderId)));
     } catch (e) {
       const retryable = e instanceof HttpError ? e.status >= 500
         : !(e instanceof Error && ['InvalidPDFException', 'PasswordException', 'FormatError'].includes(e.name));
@@ -135,21 +136,27 @@ function requirePaper(id: string): PaperRow {
   return p;
 }
 
-papers.put('/papers/folder', async (c) => {
-  const body = await c.req.json<Record<string, unknown>>().catch(() => { throw new HttpError(400, '올바른 JSON 이동 요청을 보내세요'); });
-  if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.paperIds) || !body.paperIds.length ||
-      body.paperIds.some((id) => typeof id !== 'string' || !id.trim()) || new Set(body.paperIds).size !== body.paperIds.length ||
-      !Object.hasOwn(body, 'folderId') || body.folderId === undefined) {
-    throw new HttpError(400, '이동할 논문 ID 목록과 폴더를 지정하세요');
+function validIds(value: unknown, seen = new Set<string>()): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (const id of value) {
+    if (typeof id !== 'string' || !id || /\s/.test(id) || seen.has(id)) return false;
+    seen.add(id);
   }
-  const paperIds = body.paperIds as string[];
+  return true;
+}
+
+papers.put('/papers/folder', async (c) => {
+  const { paperIds, add, remove } = await c.req.json<Record<string, unknown>>().catch(() => null) ?? {};
+  const folderIds = new Set<string>();
+  if (!validIds(paperIds) || !paperIds.length || !validIds(add, folderIds) || !validIds(remove, folderIds) || !folderIds.size) {
+    throw new HttpError(400, '논문과 추가·제거할 폴더를 확인하세요');
+  }
   const updated = tx(() => {
-    const folderId = folderInput(body.folderId)!;
-    for (const id of paperIds) requirePaper(id);
+    const papers = paperIds.map(requirePaper);
+    for (const id of folderIds) requireFolder(id);
     const timestamp = now();
-    const update = db.prepare('UPDATE papers SET folder_id=?, updated_at=? WHERE id=?');
-    for (const id of paperIds) update.run(folderId, timestamp, id);
-    return paperIds.map((id) => paperDto(getPaper(id)!));
+    for (const id of paperIds) changePaperFolders(id, add, remove, timestamp);
+    return papers.map((paper) => paperDto(paper));
   });
   return c.json(updated);
 });

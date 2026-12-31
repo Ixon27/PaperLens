@@ -25,12 +25,22 @@ libraryExportRoutes.post('/library/export', async (c) => {
   const blocks = db.prepare('SELECT idx, is_ref, text, kind FROM blocks WHERE paper_id=?');
   const translations = db.prepare('SELECT block_idx FROM translations WHERE paper_id=?');
   const analysis = db.prepare("SELECT 1 FROM artifacts WHERE paper_id=? AND kind='analysis'");
-  const folders = new Map((db.prepare('SELECT id, name FROM folders').all() as { id: string; name: string }[]).map((folder) => [folder.id, folder.name]));
+  const folderNames = new Map<string, string>();
+  if (format === 'md' || format === 'xlsx') {
+    const memberships = db.prepare(`
+      SELECT pf.paper_id, group_concat(f.name, '; ' ORDER BY f.name_key, f.id) AS names
+      FROM paper_folders pf JOIN folders f ON f.id = pf.folder_id
+      GROUP BY pf.paper_id
+    `);
+    for (const { paper_id, names } of memberships.iterate() as Iterable<{ paper_id: string; names: string }>) {
+      folderNames.set(paper_id, names);
+    }
+  }
   const rows: LibraryExportPaper[] = papers.map((paper) => {
     const eligible = (blocks.all(paper.id) as Pick<BlockRow, 'idx' | 'is_ref' | 'text' | 'kind'>[]).filter(isTranslatable);
     // Count against exactly the translatable block set (not orphan/stale translations).
     const translatedIds = new Set((translations.all(paper.id) as { block_idx: number }[]).map((r) => r.block_idx));
-    return { paper, authors: parseAuthors(paper), folderName: paper.folder_id ? folders.get(paper.folder_id) ?? null : null,
+    return { paper, authors: parseAuthors(paper), folderName: folderNames.get(paper.id) ?? null,
       translation: { total: eligible.length, done: eligible.filter((b) => translatedIds.has(b.idx)).length }, analysis: !!analysis.get(paper.id) };
   });
   const filename = `논문-목록-${new Date().toISOString().slice(0, 10)}.${format}`;

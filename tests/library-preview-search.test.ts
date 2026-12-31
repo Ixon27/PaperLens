@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Router } from 'wouter';
 import { ApiError } from '../src/web/api';
-import { LibrarySearchMatch, LibrarySearchScope, PdfImportActions, uploadPdfBatch } from '../src/web/pages/Library';
+import { LibrarySearchMatch, LibrarySearchScope, matchesFolder, PdfImportActions, uploadPdfBatch } from '../src/web/pages/Library';
 import { LibraryReader } from '../src/web/pages/LibraryReader';
 import type { JobDto, PaperDto } from '../src/web/types';
 
@@ -24,13 +24,38 @@ const button = (actions: ReactElement<{ children: ReactElement[] }>, label: stri
 const paper: PaperDto = {
   id: 'preview', title: 'A paper', authors: [], year: null, journal: null, volume: null, issue: null, pages: null,
   doi: '10.1234/example', arxivId: null, openalexId: null, hasPdf: false, pageCount: null, field: null,
-  fieldSuggested: null, createdAt: '2026-01-01', lastOpenedAt: null, starred: false, readStatus: 'unread', folderId: null,
+  fieldSuggested: null, createdAt: '2026-01-01', lastOpenedAt: null, starred: false, readStatus: 'unread', folderIds: [],
   status: { analysis: false, analysisState: 'none', analysisRunning: false, mindmap: false, translation: { done: 0, total: 0 }, blockCount: 0, comparisonText: false },
   job: null, importJob: null,
 };
 const preview = (overrides: Partial<PaperDto> = {}) => render(createElement(LibraryReader, { paper: { ...paper, ...overrides }, onChanged: async () => {} }));
 const importJob = (status: JobDto['status'], extra: Partial<JobDto> = {}): JobDto => ({
   id: 'import', kind: 'import', status, progress: 0.3, message: null, error: null, ...extra,
+});
+
+describe('automatic field folders', () => {
+  it('keeps unknown papers distinct from general and includes them in the library', () => {
+    expect(matchesFolder(paper, 'all')).toBe(true);
+    expect(matchesFolder(paper, 'unfiled')).toBe(true);
+    expect(matchesFolder(paper, 'field:unknown')).toBe(true);
+    expect(matchesFolder(paper, 'field:general')).toBe(false);
+    expect(matchesFolder({ ...paper, field: 'general' }, 'field:general')).toBe(true);
+    expect(matchesFolder(paper, 'field:invalid')).toBe(false);
+  });
+
+  it('includes a paper in both personal folders independently of its field', () => {
+    const shared: PaperDto = { ...paper, folderIds: ['A', 'B'], field: 'life' };
+    expect(['all', 'A', 'B', 'C', 'unfiled', 'field:life'].filter((id) => matchesFolder(shared, id))).toEqual(['all', 'A', 'B', 'field:life']);
+  });
+
+  it('uses a suggestion only until a field is confirmed', () => {
+    const suggested = { ...paper, fieldSuggested: 'life' } as const;
+    const confirmed = { ...suggested, field: 'medicine' } as const;
+    expect(matchesFolder(suggested, 'field:life')).toBe(true);
+    expect(matchesFolder(suggested, 'field:unknown')).toBe(false);
+    expect(matchesFolder(confirmed, 'field:medicine')).toBe(true);
+    expect(matchesFolder(confirmed, 'field:life')).toBe(false);
+  });
 });
 
 describe('library import recovery', () => {
@@ -42,7 +67,7 @@ describe('library import recovery', () => {
     expect(failures).toEqual([{ message: 'notes.docx: PDF 파일만 가져올 수 있습니다' }]);
     expect(fetch).not.toHaveBeenCalled();
     const onChoose = vi.fn();
-    const actions = PdfImportActions({ failures, disabled: false, canChoose: true, onChoose, onRetry: vi.fn() });
+    const actions = PdfImportActions({ failures, destinationName: '내 폴더 미지정', disabled: false, canChoose: true, onChoose, onRetry: vi.fn() });
     button(actions, '다른 PDF 선택')?.props.onClick();
     expect(onChoose).toHaveBeenCalledOnce();
     expect(button(actions, '실패한 PDF 다시 시도')).toBeNull();
@@ -51,16 +76,17 @@ describe('library import recovery', () => {
   it('keeps a successful PDF and retries only the failed transient file even with duplicate names', async () => {
     const files = [new File(['valid data'], 'experiment.pdf'), new File(['unreadable'], 'broken.pdf'), new File(['retry data'], 'experiment.pdf')];
     const fetch = vi.fn().mockResolvedValueOnce(Response.json([
-      { name: 'experiment.pdf', paperId: 'first', folderId: 'scope' },
+      { name: 'experiment.pdf', paperId: 'first', folderIds: ['scope'] },
       { name: 'broken.pdf', error: '읽을 수 없는 PDF', retryable: false },
       { name: 'experiment.pdf', error: '일시적 오류', retryable: true },
-    ])).mockResolvedValueOnce(Response.json([{ name: 'experiment.pdf', paperId: 'second', folderId: 'scope' }]));
+    ])).mockResolvedValueOnce(Response.json([{ name: 'experiment.pdf', paperId: 'second', folderIds: ['scope'] }]));
     vi.stubGlobal('fetch', fetch);
     const batch = await uploadPdfBatch(files, 'physics', 'scope');
     expect(batch.successes.map(({ paperId }) => paperId)).toEqual(['first']);
     expect(batch.failures.map(({ message }) => message)).toEqual(['broken.pdf: 읽을 수 없는 PDF', 'experiment.pdf: 일시적 오류']);
     const onRetry = vi.fn((retry: File[]) => uploadPdfBatch(retry, 'physics', 'scope'));
-    const actions = PdfImportActions({ failures: batch.failures, disabled: false, canChoose: true, onChoose: vi.fn(), onRetry });
+    const actions = PdfImportActions({ failures: batch.failures, destinationName: '내 폴더에 추가: 연구', disabled: false, canChoose: true, onChoose: vi.fn(), onRetry });
+    expect(render(actions)).toContain('다시 시도 시 내 폴더에 추가: 연구');
     button(actions, '실패한 PDF 다시 시도')?.props.onClick();
     const result = onRetry.mock.results[0];
     if (result?.type !== 'return') throw new Error('The retry action did not start an upload');

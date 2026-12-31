@@ -1,12 +1,52 @@
-import { createElement } from 'react';
+import { Children, createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { ChatModelPicker } from '../src/web/components/ChatModelPicker';
 import { JobBar } from '../src/web/components/JobBar';
+import { ReaderToolsMenu } from '../src/web/components/ReaderToolsMenu';
+import type { BackgroundResultNotice, ReaderResultTool } from '../src/web/state/backgroundNotices';
 import { explanationMarkerLabel } from '../src/web/pdf/ExplainLayer';
 import type { JobDto } from '../src/web/types';
 
 vi.mock('../src/web/state/models', () => ({ useModelCatalog: () => ({ catalog: null, loading: true, error: null }), refreshCatalog: vi.fn() }));
+
+function notice(tool: ReaderResultTool, status: BackgroundResultNotice['status'] = 'done'): BackgroundResultNotice {
+  return { jobId: `job-${tool}`, paperIds: ['atlas'], target: { kind: 'tool', tool }, status };
+}
+
+it.each([
+  { notices: [], labels: [] },
+  { notices: [notice('summary')], labels: ['요약 완료'] },
+  { notices: [notice('keywords'), notice('summary')], labels: ['핵심 용어 완료', '요약 완료'] },
+  { notices: [notice('translation', 'error'), notice('analysis')], labels: ['번역 실패', '심층 분석 완료'] },
+])('opens each result from one reader menu: $labels', ({ notices, labels }) => {
+  const onOpen = vi.fn();
+  const menu = ReaderToolsMenu({ notices, open: true, buttonRef: null, onToggle: vi.fn(), onOpen, children: null });
+  const html = renderToStaticMarkup(menu);
+  expect(html.match(/aria-controls="reader-tools-list"/g)).toHaveLength(1);
+  const trigger = html.match(/<button[^>]*>.*?<\/button>/)?.[0] ?? '';
+  expect(trigger).toContain('더 보기');
+  expect(trigger.match(/결과 \d+/g) ?? []).toEqual(labels.length ? [`결과 ${labels.length}`] : []);
+  expect(trigger.includes('실패 포함')).toBe(labels.includes('번역 실패'));
+  expect(html.includes('이 논문의 작업 결과')).toBe(labels.length > 0);
+  expect(html).toContain('role="status"');
+  expect(onOpen).not.toHaveBeenCalled();
+  const results: string[] = [];
+  function selectResults(node: ReactNode) {
+    Children.forEach(node, (child) => {
+      if (!isValidElement<{ children?: ReactNode; onClick(): void }>(child)) return;
+      if (child.type !== 'button') return selectResults(child.props.children);
+      const label = renderToStaticMarkup(child).match(/([^<>]+): 결과 보기<\/button>/)?.[1];
+      if (label) {
+        results.push(label);
+        child.props.onClick();
+      }
+    });
+  }
+  selectResults(menu);
+  expect(results).toEqual(labels);
+  expect(onOpen.mock.calls.map(([result]) => result.jobId)).toEqual(notices.map(({ jobId }) => jobId));
+});
 
 it('offers an actionable conversation model selector before configuration is available', () => {
   const html = renderToStaticMarkup(createElement(ChatModelPicker, { value: null, disabled: false, onChange: () => {} }));

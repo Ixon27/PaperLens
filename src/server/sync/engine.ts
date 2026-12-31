@@ -8,7 +8,8 @@ import { deletePaper } from '../tasks/delete-paper';
 import { extractPaperPdf, paperIdByDoi } from '../tasks/import';
 import type { RemoteFile, SyncTransport } from './drive';
 import {
-  ENTITIES, FOLDER_SCOPE, applyPaper, applyRow, blockHashes, deleteRow, fileSha256, placePdf, readFolderRows, readPaperRows, rowHash, sha1,
+  ENTITIES, FOLDER_SCOPE, applyPaper, applyRow, assignmentIds, blockHashes, deleteRow, fileSha256, placePdf, readFolderRows, readPaperRows,
+  resolveAssignmentIds, rowHash, sha1,
   type BlobFiles, type BlobSources, type Entity, type PaperRows, type RowData,
 } from './rows';
 import { Clock, deviceId, setMeta } from './state';
@@ -42,7 +43,7 @@ export interface SyncResult {
   applied: number;
   /** Own paper files uploaded. */
   published: number;
-  /** Other devices' files to read again next time (busy paper, missing block or blob). */
+  /** Other devices' files to read again next time (busy paper, missing folder, block or blob). */
   pending: number;
   devices: number;
 }
@@ -94,8 +95,10 @@ function scan(clock: Clock, sources: BlobSources): void {
         for (const [key, data] of byKey) {
           const k = rowKey(entity, key);
           seen.add(k);
-          const hash = rowHash(data);
           const s = states.get(k);
+          // An assignment tombstone already represents an empty set. Only adding a folder revives it.
+          if (s?.deleted && entity === 'folder_assignment' && data.folder_id === null) continue;
+          const hash = rowHash(data);
           if (!s) setState(id, entity, key, { version: clock.tick(), base: null, hash, deleted: false });
           else if (s.deleted || s.hash !== hash) setState(id, entity, key, { version: clock.tick(), base: s.version, hash, deleted: false });
         }
@@ -134,6 +137,7 @@ function isBundleRow(r: unknown): r is BundleRow {
     const name = dataOk ? (data as RowData).name : null;
     if (typeof name !== 'string' || !name.trim() || Array.from(name.trim()).length > 80) return false;
   }
+  if (entity === 'folder_assignment' && (key !== '_' || (deleted === 0 && (!dataOk || assignmentIds(data as RowData) === null)))) return false;
   return isEntity(entity) && typeof key === 'string' && typeof version === 'string' && (base === null || typeof base === 'string') && (deleted === 0 || deleted === 1) && dataOk;
 }
 
@@ -195,13 +199,9 @@ async function applyBundle(
   const paperWin = winners.find((r) => r[0] === 'paper');
   // Wait before materializing a paper: otherwise scan would version its temporary
   // empty assignment as a local edit and permanently defeat the deferred assignment.
-  if (!paperWin?.[4]) for (const r of winners) {
-    if (r[0] !== 'folder_assignment' || r[4] || typeof r[5]?.folder_id !== 'string') continue;
-    const folderId = r[5].folder_id;
-    if (!db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId)
-      && db.prepare("SELECT deleted FROM sync_rows WHERE paper_id=? AND entity='folder' AND key=?").get(FOLDER_SCOPE, folderId)?.deleted !== 1) {
-      return { status: 'pending', applied: 0 };
-    }
+  if (!paperWin?.[4] && winners.some(([entity, , , , deleted, data]) =>
+    entity === 'folder_assignment' && !deleted && data && resolveAssignmentIds(data) === null)) {
+    return { status: 'pending', applied: 0 };
   }
   const before: PaperRows | null = local ? readPaperRows(localId, new Map()) : null;
 
@@ -277,17 +277,20 @@ async function applyBundle(
     let pending = false;
     const applied: BundleRow[] = [];
     tx(() => {
-      for (const r of candidates) {
-        const [entity, key, version, base, deleted, data] = r;
-        if (entity === 'paper') {
-          applied.push(r);
-          continue;
-        }
+      const archiveConflict = ([entity, key, version, base, deleted]: BundleRow, data: RowData | null | undefined) => {
         const s = states.get(rowKey(entity, key));
         const mine = before?.get(entity)?.get(key);
         if (s && !s.deleted && mine && base !== s.version && version > s.version && (deleted || rowHash(mine) !== rowHash(data ?? {}))) {
           recordConflict(localId, entity, key, s.version, mine, version);
         }
+      };
+      for (const r of candidates) {
+        const [entity, key, , , deleted, data] = r;
+        if (entity === 'paper') {
+          applied.push(r);
+          continue;
+        }
+        if (entity !== 'folder_assignment') archiveConflict(r, data);
         if (deleted) {
           deleteRow(localId, entity, key);
           applied.push(r);
@@ -298,8 +301,11 @@ async function applyBundle(
         }
       }
       const after = readPaperRows(localId, sources);
-      for (const [entity, key, version, base, deleted] of applied) {
+      for (const r of applied) {
+        const [entity, key, version, base, deleted] = r;
         const data = after.get(entity)?.get(key);
+        // Compare memberships, not wire order, the legacy representative, or deleted folders.
+        if (entity === 'folder_assignment') archiveConflict(r, data);
         setState(localId, entity, key, { version, base, hash: data ? rowHash(data) : '', deleted: deleted === 1 || !data });
       }
     });

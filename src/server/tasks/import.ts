@@ -81,32 +81,34 @@ interface NewPaper {
 function insertPaper(p: NewPaper) {
   const id = nanoid(10);
   const t = now();
-  const folderId = survivingFolderId(p.folderId);
-  db.prepare(
-    `INSERT INTO papers(id,title,authors,year,journal,volume,issue,pages,doi,arxiv_id,openalex_id,pmid,pmcid,abstract,field,folder_id,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    id,
-    p.title,
-    JSON.stringify(p.authors ?? []),
-    p.year ?? null,
-    p.journal ?? null,
-    p.volume ?? null,
-    p.issue ?? null,
-    p.pages ?? null,
-    p.doi ?? null,
-    p.arxiv_id ?? null,
-    p.openalex_id ?? null,
-    p.pmid ?? null,
-    p.pmcid ?? null,
-    p.abstract ?? null,
-    p.field ?? null,
-    folderId,
-    t,
-    t,
-  );
-  refreshFts(id);
-  return { paperId: id, folderId };
+  return tx(() => {
+    const folderId = survivingFolderId(p.folderId);
+    db.prepare(
+      `INSERT INTO papers(id,title,authors,year,journal,volume,issue,pages,doi,arxiv_id,openalex_id,pmid,pmcid,abstract,field,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      id,
+      p.title,
+      JSON.stringify(p.authors ?? []),
+      p.year ?? null,
+      p.journal ?? null,
+      p.volume ?? null,
+      p.issue ?? null,
+      p.pages ?? null,
+      p.doi ?? null,
+      p.arxiv_id ?? null,
+      p.openalex_id ?? null,
+      p.pmid ?? null,
+      p.pmcid ?? null,
+      p.abstract ?? null,
+      p.field ?? null,
+      t,
+      t,
+    );
+    if (folderId) db.prepare('INSERT INTO paper_folders(paper_id, folder_id) VALUES(?,?)').run(id, folderId);
+    refreshFts(id);
+    return { paperId: id, folderIds: folderId ? [folderId] : [] };
+  });
 }
 
 /** Split "Ashish Vaswani" into {family:"Vaswani", given:"Ashish"}. */
@@ -442,7 +444,7 @@ export async function importUpload(fileName: string, data: Buffer, field: FieldI
       return { name: fileName, ...duplicateResult(dup, folderId) };
     }
     // Reserve the DOI before the asynchronous enrichment job starts, so overlapping uploads dedupe.
-    const { paperId, folderId: assignedFolderId } = insertPaper({ title, doi, arxiv_id: arxivId, field, folderId });
+    const { paperId, folderIds } = insertPaper({ title, doi, arxiv_id: arxivId, field, folderId });
     renameSync(tmp, pdfPath(paperId));
     const jobId = startJob(paperId, 'import', async (ctx) => {
       if (doi) {
@@ -457,7 +459,7 @@ export async function importUpload(fileName: string, data: Buffer, field: FieldI
       }
       await ingestPdf(paperId, ctx, extracted);
     });
-    return { name: fileName, paperId, folderId: assignedFolderId, jobId };
+    return { name: fileName, paperId, folderIds, jobId };
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;

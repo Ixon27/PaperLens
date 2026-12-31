@@ -5,7 +5,7 @@ import { nanoid } from 'nanoid';
 import { PATHS } from '../config';
 import type { SQLInputValue } from 'node:sqlite';
 import { db, now } from '../db';
-import { folderNameKey, normalizeFolderName } from '../folders';
+import { changePaperFolders, deleteFolder, folderIdsForPaper, folderNameKey, normalizeFolderName } from '../folders';
 
 /** The `image_file` column of the first matching row. */
 function imageFileOf(sql: string, ...params: SQLInputValue[]): string | null {
@@ -33,6 +33,34 @@ export const rowHash = (data: RowData) => sha1(JSON.stringify(data));
 
 /** Library-wide rows use an empty scope, never a paper id. */
 export const FOLDER_SCOPE = '';
+
+const isFolderId = (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0;
+
+/** The list is authoritative when present; old devices only send the singular value. */
+export function assignmentIds(data: RowData): string[] | null {
+  if (Object.hasOwn(data, 'folder_ids')) {
+    const ids = data.folder_ids;
+    return Array.isArray(ids) && ids.length > 0 && ids.every(isFolderId) && new Set(ids).size === ids.length ? ids : null;
+  }
+  const id = data.folder_id;
+  return id === null ? [] : isFolderId(id) ? [id] : null;
+}
+
+/** Drop deleted targets and defer the entire assignment if any target is still unknown. */
+export function resolveAssignmentIds(data: RowData): string[] | null {
+  const ids = assignmentIds(data);
+  if (!ids?.length) return ids;
+  const folder = db.prepare('SELECT 1 FROM folders WHERE id=?');
+  const deleted = db.prepare("SELECT 1 FROM sync_rows WHERE paper_id=? AND entity='folder' AND key=? AND deleted=1");
+  let surviving: string[] | undefined;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (folder.get(id)) surviving?.push(id);
+    else if (deleted.get(FOLDER_SCOPE, id)) surviving ??= ids.slice(0, i);
+    else return null;
+  }
+  return surviving ?? ids;
+}
 
 export function readFolderRows(): PaperRows {
   const rows: PaperRows = new Map(ENTITIES.map((e) => [e, new Map()]));
@@ -107,7 +135,9 @@ export function readPaperRows(paperId: string, sources: BlobSources): PaperRows 
     starred: p.starred, read_status: p.read_status,
     pdf: blobOf(p.pdf_file ? join(PATHS.pdfs, p.pdf_file as string) : null, sources),
   });
-  rows.get('folder_assignment')!.set('_', { folder_id: p.folder_id ?? null });
+  const ids = folderIdsForPaper(paperId);
+  // Preserve the old wire shape and hash for zero or one membership.
+  rows.get('folder_assignment')!.set('_', ids.length > 1 ? { folder_id: ids[0], folder_ids: ids } : { folder_id: ids[0] ?? null });
   for (const t of db.prepare('SELECT * FROM threads WHERE paper_id=?').all(paperId) as Record<string, unknown>[]) {
     rows.get('thread')!.set(t.id as string, { title: t.title, model: t.model, kind: t.kind, anchor: t.anchor, created_at: t.created_at });
   }
@@ -209,13 +239,11 @@ export function applyRow(paperId: string, entity: Exclude<Entity, 'paper'>, key:
       applyFolder(key, d);
       return true;
     case 'folder_assignment': {
-      const folderId = str(d.folder_id);
-      if (folderId && !db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId)) {
-        const tombstone = db.prepare("SELECT deleted FROM sync_rows WHERE paper_id=? AND entity='folder' AND key=?").get(FOLDER_SCOPE, folderId);
-        if (tombstone?.deleted !== 1) return false;
-      }
-      db.prepare('UPDATE papers SET folder_id=?, updated_at=? WHERE id=?')
-        .run(folderId && db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId) ? folderId : null, now(), paperId);
+      const ids = resolveAssignmentIds(d);
+      if (!ids) return false;
+      const remove = new Set(folderIdsForPaper(paperId));
+      const add = ids.filter((id) => !remove.delete(id));
+      if (add.length || remove.size) changePaperFolders(paperId, add, [...remove], now());
       return true;
     }
     case 'thread':
@@ -280,12 +308,13 @@ export function applyRow(paperId: string, entity: Exclude<Entity, 'paper'>, key:
 export function deleteRow(paperId: string, entity: Exclude<Entity, 'paper'>, key: string): void {
   switch (entity) {
     case 'folder':
-      db.prepare('UPDATE papers SET folder_id=NULL, updated_at=? WHERE folder_id=?').run(now(), key);
-      db.prepare('DELETE FROM folders WHERE id=?').run(key);
+      deleteFolder(key);
       return;
-    case 'folder_assignment':
-      db.prepare('UPDATE papers SET folder_id=NULL, updated_at=? WHERE id=?').run(now(), paperId);
+    case 'folder_assignment': {
+      const ids = folderIdsForPaper(paperId);
+      if (ids.length) changePaperFolders(paperId, [], ids, now());
       return;
+    }
     case 'thread': {
       const images = db.prepare('SELECT image_file FROM messages WHERE thread_id=? AND image_file IS NOT NULL').all(key).map((r) => r.image_file);
       db.prepare('DELETE FROM threads WHERE id=? AND paper_id=?').run(key, paperId);
